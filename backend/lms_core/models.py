@@ -452,6 +452,7 @@ class LearningActivity(models.Model):
     title = models.CharField(max_length=255)
     description = models.TextField(blank=True)
     activity_type = models.CharField(max_length=16, choices=ACTIVITY_TYPES)
+    session_size = models.PositiveIntegerField(default=0)
     is_published = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -476,8 +477,10 @@ class LearningActivityAttempt(models.Model):
     )
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name='activity_attempts')
     responses = models.JSONField(default=list)
+    drawn = models.JSONField(default=list, blank=True)
     score = models.FloatField(null=True, blank=True)
     completed_items = models.PositiveIntegerField(default=0)
     total_items = models.PositiveIntegerField(default=0)
+    submitted = models.BooleanField(default=True)
     submitted_at = models.DateTimeField(auto_now_add=True)
         

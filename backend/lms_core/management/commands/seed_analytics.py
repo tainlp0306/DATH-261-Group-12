@@ -33,7 +33,8 @@ PERSONAS = (
     + ['too_new'] * 3
 )
 LABELED_POSITIVE = {'dropout_late', 'dropout_early', 'struggling', 'struggling_mild', 'crammer'}
-PREDICTED_POSITIVE = {'dropout_late', 'dropout_early', 'struggling', 'crammer', 'on_track_break'}
+# A crammer logs one correct attempt on each word. That is below the half-life minimum, so the detector does not flag them.
+PREDICTED_POSITIVE = {'dropout_late', 'dropout_early', 'struggling', 'on_track_break'}
 
 
 def _f1(tp, fp, fn):

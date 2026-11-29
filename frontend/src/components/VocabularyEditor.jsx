@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { courseApi } from '../api/courseApi';
+import CsvFormatGuide from './CsvFormatGuide';
 
 const EMPTY = {
   word: '', meaning: '', romaji: '', prompt: '', options: '', answer: '', kind: 'typing',
@@ -20,6 +21,8 @@ export default function VocabularyEditor({ courseId }) {
   const [form, setForm] = useState(EMPTY);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [csvName, setCsvName] = useState('');
+  const csvInputRef = useRef(null);
 
   const load = async () => {
     const data = await courseApi.getCourseVocabulary(courseId);
@@ -77,8 +80,41 @@ export default function VocabularyEditor({ courseId }) {
     item.kind === 'theory' || item.kind === 'choice' ? item.prompt : item.word
   );
 
+  const importCsv = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setCsvName(file.name);
+    try {
+      const result = await courseApi.importCourseVocabulary(courseId, await file.text());
+      if (result.errors?.length) toast.error(result.errors[0]);
+      if (result.added) {
+        await load();
+        toast.success(`Đã thêm ${result.added} mục vào kho luyện tập.`);
+      }
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Không nhập được tệp.');
+    }
+  };
+
   return (
     <div className="space-y-6" data-testid="vocabulary-editor">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
+        <p className="text-sm font-semibold text-slate-900">Kho luyện tập đang có {items.length} mục</p>
+        <button
+          type="button"
+          onClick={() => csvInputRef.current?.click()}
+          className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-800"
+        >
+          Chọn tệp CSV
+        </button>
+        <input ref={csvInputRef} type="file" accept=".csv,text/csv" className="sr-only" onChange={importCsv} />
+        <p className="w-full text-xs text-slate-600">
+          {csvName ? `Đã chọn ${csvName}. ` : ''}
+          Nhập từ và nghĩa bằng tay ở form bên dưới, hoặc chọn tệp có cột word, meaning và romaji.
+        </p>
+      </div>
+      <CsvFormatGuide />
       <form onSubmit={onSubmit} className="grid gap-3 rounded-2xl border border-slate-200 bg-white p-5 md:grid-cols-2">
         <label className="text-xs font-bold uppercase text-slate-600">
           Hình thức

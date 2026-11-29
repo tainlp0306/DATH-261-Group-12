@@ -62,10 +62,11 @@ class AnalyticsFormulaTests(TestCase):
         self.assertIsNone(retention_score(4, 4, 0))
         self.assertIsNone(retention_score(5, 5, None))
         self.assertEqual(retention_score(5, 5, 0), 100.0)
-        self.assertEqual(retention_score(5, 5, 7), 50.0)
-        self.assertEqual(retention_score(5, 5, 14), 25.0)
-        self.assertEqual(retention_score(5, 0, 0), 0.0)
-        self.assertEqual(retention_score(10, 5, 0), 50.0)
+        self.assertEqual(retention_score(5, 5, 7), 85.9)
+        self.assertEqual(retention_score(5, 5, 14), 73.8)
+        self.assertEqual(retention_score(5, 0, 0), 100.0)
+        self.assertEqual(retention_score(10, 5, 0), 100.0)
+        self.assertEqual(retention_score(5, 3, 7), 8.8)
 
     def test_completion_threshold_is_exclusive_and_needs_14_days(self):
         open_case = classify_risk(_metrics(enrolled_days=14, completion_ratio=0.40))
@@ -100,15 +101,17 @@ class AnalyticsFormulaTests(TestCase):
         self.assertEqual(row['reasons'], [])
         self.assertGreaterEqual(row['risk_score'], 50)
         self.assertEqual(row['risk_level'], 'at_risk')
+        self.assertIn('Điểm rủi ro', row['score_note'])
+        self.assertIn('pace', row['risk_parts'])
 
     def test_crammer_shape_is_not_caught_by_the_baseline(self):
         row = classify_risk(_metrics(
             enrolled_days=18,
             completion_ratio=1,
-            days_since_last_active=16,
-            practice_attempts=15,
-            practice_correct=15,
-            days_since_last_practice=16,
+            days_since_last_active=6,
+            practice_attempts=5,
+            practice_correct=3,
+            days_since_last_practice=7,
             avg_quiz_score=8.5,
         ))
         self.assertFalse(row['baseline_positive'])
@@ -201,7 +204,8 @@ class AnalyticsApiTests(APITestCase):
                 occurred_at=timezone.now() - timedelta(days=1),
             )
         row = analyze_course(self.course)['rows'][0]
-        self.assertEqual(row['consecutive_low_quizzes'], 3)
+        self.assertEqual(row['quiz_count'], 1)
+        self.assertEqual(row['consecutive_low_quizzes'], 0)
 
     def test_submission_fallback_ignores_file_scores_and_uses_latest_pass(self):
         self._enroll(days_ago=3)
@@ -331,11 +335,11 @@ class AnalyticsSeedTests(APITestCase):
         now = datetime.fromisoformat(meta['as_of'])
         report = analyze_course(course, now)
         self.assertEqual(len(report['rows']), 24)
-        self.assertEqual(report['at_risk_count'], 12)
+        self.assertEqual(report['at_risk_count'], 9)
         predicted = {row['username'] for row in report['rows'] if row['risk_level'] in ('at_risk', 'critical')}
         baseline = {row['username'] for row in report['rows'] if row['baseline_positive']}
         self.assertEqual(predicted, {user for user, persona in labels.items() if persona in {
-            'dropout_late', 'dropout_early', 'struggling', 'crammer', 'on_track_break',
+            'dropout_late', 'dropout_early', 'struggling', 'on_track_break',
         }})
         self.assertEqual(baseline, {user for user, persona in labels.items() if persona in {'dropout_late', 'struggling'}})
         self.assertTrue(any(point['median_completion'] not in (None, 0) for point in report['weekly_progress']))

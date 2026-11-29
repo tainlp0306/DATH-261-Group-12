@@ -20,14 +20,63 @@ const riskStyles = {
 
 const percent = (value) => `${Math.round((value || 0) * 100)}%`;
 
-const policyFields = [
-  ['plan_days', 'Kế hoạch (ngày)', 1],
-  ['min_enrolled_days', 'Ngày trước khi xét tiến độ', 1],
-  ['low_completion_ratio', 'Ngưỡng hoàn thành', 0.05],
-  ['inactive_days', 'Ngày nghỉ', 1],
-  ['quiz_fail_below', 'Điểm quiz thấp', 0.1],
-  ['quiz_streak_min', 'Số quiz thấp liên tiếp', 1],
-  ['retention_flag_below', 'Ngưỡng độ ghi nhớ', 1],
+const ruleCards = [
+  {
+    title: 'Luật 1 · Tiến độ',
+    description: 'Học viên có tiến độ dưới X% sau X ngày ghi danh.',
+    fields: [
+      ['min_enrolled_days', 'Ngày xét', 1],
+      ['low_completion_ratio', 'Tiến độ ngưỡng (0.4 = 40%)', 0.05],
+    ],
+  },
+  {
+    title: 'Luật 2 · Chuỗi quiz',
+    description: 'X bài kiểm tra chính thức gần nhất đều dưới Y/10. Bài luyện ngắn không nằm trong chuỗi này.',
+    fields: [
+      ['quiz_streak_min', 'Số bài', 1],
+      ['quiz_fail_below', 'Điểm ngưỡng /10', 0.1],
+    ],
+  },
+  {
+    title: 'Luật 3 · Nghỉ học',
+    description: 'Nghỉ ít nhất X ngày trong khi mức hoàn thành còn dưới Y%.',
+    fields: [
+      ['inactive_days', 'Số ngày nghỉ', 1],
+      ['inactive_completion_below', 'Hoàn thành còn dưới (0.8 = 80%)', 0.05],
+    ],
+  },
+  {
+    title: 'Luật 4 · Nghỉ dài',
+    description: 'Không học ít nhất X ngày và chưa học xong khóa.',
+    fields: [
+      ['critical_inactive_days', 'Số ngày', 1],
+    ],
+  },
+  {
+    title: 'Luật 5 · Độ ghi nhớ',
+    description: 'Điểm ghi nhớ trung bình dưới X sau khi một mục đủ Y lần luyện. p = 2^(−Δ / h), với h = 2^(số lần đúng − số lần sai).',
+    fields: [
+      ['retention_min_attempts', 'Số lần tối thiểu', 1],
+      ['retention_flag_below', 'Ngưỡng /100', 1],
+    ],
+  },
+  {
+    title: 'Điểm rủi ro',
+    description: 'Ba mức đọc từ điểm tổng. Trọng số 40, 25, 20 và 15, cùng hằng số 2 và 8 trong phạt nghỉ, giữ cố định trong lượt này.',
+    fields: [
+      ['plan_days', 'Kế hoạch (ngày)', 1],
+      ['watch_score', 'Ngưỡng theo dõi', 1],
+      ['at_risk_score', 'Ngưỡng can thiệp', 1],
+      ['critical_score', 'Ngưỡng can thiệp gấp', 1],
+    ],
+  },
+];
+
+const partLabels = [
+  ['pace', 'Tiến độ'],
+  ['inactivity', 'Nghỉ'],
+  ['quiz', 'Quiz'],
+  ['retention', 'Ghi nhớ'],
 ];
 
 export default function CourseAnalytics({ courseId }) {
@@ -106,26 +155,39 @@ export default function CourseAnalytics({ courseId }) {
       </header>
 
       {policy && (
-        <form onSubmit={savePolicy} className="rounded-xl border border-slate-200 bg-white p-4" aria-label="Ngưỡng cảnh báo của khóa">
-          <h3 className="font-semibold text-slate-900">Ngưỡng của khóa này</h3>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {policyFields.map(([name, label, step]) => (
-              <label key={name} className="text-xs font-semibold text-slate-600">
-                {label}
-                <input
-                  type="number"
-                  step={step}
-                  value={policy[name]}
-                  onChange={(input) => setPolicy((current) => ({
-                    ...current,
-                    [name]: step < 1 ? Number(input.target.value) : Number.parseInt(input.target.value, 10),
-                  }))}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-900"
-                />
-              </label>
+        <form onSubmit={savePolicy} className="space-y-3" aria-label="Ngưỡng cảnh báo của khóa">
+          <div className="grid gap-3 lg:grid-cols-2">
+            {ruleCards.map((card) => (
+              <section key={card.title} className="rounded-xl border border-slate-200 bg-white p-4">
+                <h3 className="font-semibold text-slate-900">{card.title}</h3>
+                <p className="mt-1 text-sm text-slate-600">{card.description}</p>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  {card.fields.map(([name, label, step]) => (
+                    <label key={name} className="text-xs font-semibold text-slate-600">
+                      {label}
+                      <input
+                        type="number"
+                        step={step}
+                        min="0"
+                        value={policy[name] ?? ''}
+                        onChange={(input) => setPolicy((current) => ({
+                          ...current,
+                          [name]: input.target.value === '' ? '' : (step < 1 ? Number(input.target.value) : Number.parseInt(input.target.value, 10)),
+                        }))}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-900"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </section>
             ))}
           </div>
-          <button type="submit" disabled={savingPolicy} className="mt-3 rounded-lg bg-indigo-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+          <p className="text-xs text-slate-500">
+            Công thức đầy đủ nằm trong tài liệu{' '}
+            <a className="font-semibold text-indigo-700 underline" href="/cong-thuc-canh-bao.pdf">Công thức cảnh báo</a>.
+            Cơ số 2 của đường quên không phải hằng số 2 trong phạt nghỉ.
+          </p>
+          <button type="submit" disabled={savingPolicy} className="rounded-lg bg-indigo-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
             {savingPolicy ? 'Đang lưu…' : 'Lưu ngưỡng'}
           </button>
         </form>
@@ -182,7 +244,7 @@ export default function CourseAnalytics({ courseId }) {
         </div>
         <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-600">
           <span className="inline-flex items-center gap-2"><i className="h-2.5 w-2.5 bg-indigo-600" /> Thực tế</span>
-          <span className="inline-flex items-center gap-2"><i className="h-2.5 w-2.5 bg-slate-300" /> Mốc tham chiếu 28 ngày</span>
+          <span className="inline-flex items-center gap-2"><i className="h-2.5 w-2.5 bg-slate-300" /> Mốc tham chiếu {report.plan_days} ngày</span>
           <span className="inline-flex items-center gap-2"><i className="h-2.5 w-2.5 bg-teal-500" /> Điểm quiz TB/10</span>
         </div>
       </section>
@@ -190,7 +252,11 @@ export default function CourseAnalytics({ courseId }) {
       <section data-testid="at-risk-table" className="overflow-hidden rounded-xl border border-slate-200 bg-white" aria-labelledby="analytics-students-title">
         <div className="border-b border-slate-200 px-4 py-4">
           <h3 id="analytics-students-title" className="font-semibold text-slate-900">Học viên và lý do cảnh báo</h3>
-          <p className="mt-1 text-xs text-slate-500">Các quy tắc dựa trên tiến độ sau 14 ngày, chuỗi điểm quiz thấp và 7 ngày không hoạt động.</p>
+          <p className="mt-1 text-xs text-slate-500">
+            {policy
+              ? `Tiến độ dưới ${percent(policy.low_completion_ratio)} sau ${policy.min_enrolled_days} ngày, ${policy.quiz_streak_min} bài kiểm tra dưới ${policy.quiz_fail_below}/10, nghỉ ${policy.inactive_days} ngày khi hoàn thành dưới ${percent(policy.inactive_completion_below)}.`
+              : 'Ngưỡng của khóa này.'}
+          </p>
         </div>
         {report.students.length === 0 ? (
           <p className="p-6 text-sm text-slate-500">Chưa có học viên ghi danh để phân tích.</p>
@@ -216,9 +282,8 @@ export default function CourseAnalytics({ courseId }) {
                     <td className="px-4 py-4">
                       <p className="font-medium text-slate-800">{student.completed_lessons}/{student.total_lessons} bài · {percent(student.completion_ratio)}</p>
                       <p className="mt-1 text-xs text-slate-500">Điểm quiz TB: {student.avg_quiz_score == null ? 'Chưa có' : `${student.avg_quiz_score.toFixed(1)}/10`}</p>
-                      {student.retention_score != null && (
-                        <p className="mt-1 text-xs text-slate-500">Độ ghi nhớ: {student.retention_score}/100</p>
-                      )}
+                      <p className="mt-1 text-xs text-slate-500">Độ ghi nhớ: {student.retention_score == null ? 'Chưa đủ lượt' : `${student.retention_score}/100`}</p>
+                      <p className="mt-1 text-xs text-slate-500">Điểm rủi ro: {student.risk_score}</p>
                     </td>
                     <td className="px-4 py-4 text-slate-700">
                       {student.days_since_last_active === 0 ? 'Hôm nay' : `${student.days_since_last_active} ngày trước`}
@@ -227,11 +292,20 @@ export default function CourseAnalytics({ courseId }) {
                       <span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold ${riskStyles[student.risk_level]}`}>
                         {riskLabels[student.risk_level]}
                       </span>
+                      {student.risk_parts && (
+                        <p className="mt-2 text-xs text-slate-500">
+                          {partLabels.map(([key, label]) => `${label} ${student.risk_parts[key] ?? 0}`).join(' · ')}
+                        </p>
+                      )}
                       {student.reasons?.length > 0 ? (
                         <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-slate-600">
                           {student.reasons.map((reason) => <li key={reason.code}>{reason.text}</li>)}
                         </ul>
-                      ) : <p className="mt-2 text-xs text-slate-500">Chưa có dấu hiệu cảnh báo theo các quy tắc hiện tại.</p>}
+                      ) : student.risk_level === 'ok' ? (
+                        <p className="mt-2 text-xs text-slate-500">Chưa có dấu hiệu cảnh báo theo các quy tắc hiện tại.</p>
+                      ) : (
+                        <p className="mt-2 text-xs text-slate-600">{student.score_note}</p>
+                      )}
                     </td>
                     <td className="px-4 py-4">
                       <button

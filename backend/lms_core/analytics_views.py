@@ -45,6 +45,8 @@ def _row_payload(row):
         'practice_attempts': row['practice_attempts'],
         'retention_score': row['retention_score'],
         'risk_score': row['risk_score'],
+        'risk_parts': row.get('risk_parts'),
+        'score_note': row.get('score_note', ''),
         'risk_level': row['risk_level'],
         'reasons': row['reasons'],
         'suggested_actions': row['suggested_actions'],

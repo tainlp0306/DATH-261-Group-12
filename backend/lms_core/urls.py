@@ -33,8 +33,12 @@ from .advanced_views import (
     CourseAnalyticsView,
     CourseInterventionView,
     CourseLearningActivityListCreateView,
+    LearningActivityAttemptDetailView,
     LearningActivityAttemptView,
     LearningActivityDetailView,
+    CourseVocabularyImportView,
+    LearningActivityImportView,
+    LearningActivitySessionView,
 )
 
 urlpatterns = [
@@ -111,11 +115,15 @@ urlpatterns = [
     path('courses/<int:course_id>/analytics/practice-intervene/', CourseInterveneView.as_view(), name='course_analytics_intervene'),
     path('me/analytics/', MyAnalyticsView.as_view(), name='my_analytics'),
     path('courses/<int:course_id>/vocabulary/', CourseVocabularyListCreateView.as_view(), name='course_vocabulary'),
+    path('courses/<int:course_id>/vocabulary/import/', CourseVocabularyImportView.as_view(), name='course_vocabulary_import'),
     path('courses/<int:course_id>/practice/next/', NextPracticeItemView.as_view(), name='practice_next'),
     path('vocabulary/<int:vocabulary_id>/practice/', PracticeAttemptView.as_view(), name='practice_attempt'),
     path('courses/<int:course_id>/analytics/', CourseAnalyticsView.as_view(), name='course_analytics'),
     path('courses/<int:course_id>/analytics/intervene/', CourseInterventionView.as_view(), name='course_intervention'),
     path('courses/<int:course_id>/activities/', CourseLearningActivityListCreateView.as_view(), name='course_learning_activities'),
     path('activities/<int:activity_id>/', LearningActivityDetailView.as_view(), name='learning_activity_detail'),
+    path('activities/<int:activity_id>/import/', LearningActivityImportView.as_view(), name='learning_activity_import'),
+    path('activities/<int:activity_id>/session/', LearningActivitySessionView.as_view(), name='learning_activity_session'),
     path('activities/<int:activity_id>/attempts/', LearningActivityAttemptView.as_view(), name='learning_activity_attempt'),
+    path('activities/<int:activity_id>/attempts/<int:attempt_id>/', LearningActivityAttemptDetailView.as_view(), name='learning_activity_attempt_detail'),
 ]

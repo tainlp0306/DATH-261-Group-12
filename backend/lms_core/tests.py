@@ -1645,6 +1645,20 @@ class PracticeApiTests(APITestCase):
 		self.assertEqual(nxt.data['item']['id'], choice.data['id'])
 		self.assertNotIn('word', nxt.data['item'])
 
+	def test_practice_bank_csv_adds_word_and_meaning(self):
+		self.client.force_authenticate(self.instructor)
+		response = self.client.post(
+			reverse('course_vocabulary_import', args=[self.course.pk]),
+			{'csv': 'word,meaning,romaji\nhello,xin chào,\n,thiếu từ,\ngoodbye,tạm biệt,\n'},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+		self.assertEqual(response.data['added'], 2)
+		self.assertTrue(response.data['errors'])
+		words = set(Vocabulary.objects.filter(course=self.course).values_list('word', flat=True))
+		self.assertIn('hello', words)
+		self.assertIn('goodbye', words)
+
 	def test_next_item_uses_retention_when_nothing_is_due(self):
 		strong = Vocabulary.objects.create(course=self.course, word='strong', kind='typing')
 		weak = Vocabulary.objects.create(course=self.course, word='weak', kind='typing')
@@ -1769,11 +1783,12 @@ class AdvancedComponentsApiTests(APITestCase):
 		self.assertEqual(response.status_code, status.HTTP_200_OK)
 		self.assertEqual(response.data['enrolled_count'], 1)
 		row = response.data['students'][0]
-		self.assertEqual(row['risk_level'], 'at_risk')
-		self.assertIn('consecutive_quiz_failures', [reason['code'] for reason in row['reasons']])
-		self.assertEqual(row['quiz_count'], 3)
+		self.assertNotIn('consecutive_quiz_failures', [reason['code'] for reason in row['reasons']])
+		self.assertEqual(row['quiz_count'], 2)
+		self.assertEqual(row['consecutive_low_quizzes'], 2)
+		self.assertIn('risk_parts', row)
 		self.assertEqual(len(response.data['weekly_progress']), 8)
-		self.assertAlmostEqual(response.data['weekly_progress'][-1]['mean_quiz_score'], 3.0)
+		self.assertAlmostEqual(response.data['weekly_progress'][-1]['mean_quiz_score'], 3.5)
 
 		self.client.force_authenticate(self.other_instructor)
 		self.assertEqual(
@@ -1975,6 +1990,67 @@ class AdvancedComponentsApiTests(APITestCase):
 			LearningActivityAttempt.objects.get(pk=attempt.data['id']).responses[0]['strokes'][0],
 			[[0.1, 0.1], [0.5, 0.5], [0.9, 0.8]],
 		)
+
+	def test_bank_import_draws_unseen_items_and_keeps_history(self):
+		from unittest.mock import patch
+
+		self.client.force_authenticate(self.instructor)
+		created = self.client.post(
+			reverse('course_learning_activities', args=[self.course.pk]),
+			{
+				'title': 'Word bank',
+				'activity_type': 'vocabulary',
+				'session_size': 1,
+				'is_published': True,
+				'items': [
+					{'prompt': 'lời chào', 'answer': 'hello'},
+					{'prompt': 'tạm biệt', 'answer': 'goodbye'},
+				],
+			},
+			format='json',
+		)
+		self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+		activity_id = created.data['id']
+		imported = self.client.post(
+			reverse('learning_activity_import', args=[activity_id]),
+			{'csv': 'prompt,answer,options\nlớp học,classroom,\nSai dòng,,\n'},
+			format='json',
+		)
+		self.assertEqual(imported.status_code, status.HTTP_200_OK, imported.data)
+		self.assertEqual(imported.data['added'], 1)
+		self.assertTrue(imported.data['errors'])
+
+		self.client.force_authenticate(self.learner)
+		with patch('lms_core.services.activities.random.shuffle', lambda values: None), \
+			patch('lms_core.services.activities.random.choice', return_value='word_to_meaning'):
+			first = self.client.post(reverse('learning_activity_session', args=[activity_id]))
+		self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+		self.assertEqual(len(first.data['items']), 1)
+		self.assertEqual(first.data['items'][0]['direction'], 'word_to_meaning')
+		self.assertEqual(first.data['items'][0]['stimulus'], 'hello')
+		submitted = self.client.post(
+			reverse('learning_activity_attempt', args=[activity_id]),
+			{
+				'attempt_id': first.data['attempt_id'],
+				'responses': [{'item_id': first.data['items'][0]['id'], 'answer': 'lời chào'}],
+			},
+			format='json',
+		)
+		self.assertEqual(submitted.status_code, status.HTTP_201_CREATED, submitted.data)
+		self.assertEqual(submitted.data['score'], 10.0)
+		history = self.client.get(reverse('learning_activity_attempt', args=[activity_id]))
+		self.assertEqual(len(history.data), 1)
+		detail = self.client.get(reverse(
+			'learning_activity_attempt_detail',
+			args=[activity_id, submitted.data['id']],
+		))
+		self.assertEqual(detail.status_code, status.HTTP_200_OK)
+		self.assertEqual(detail.data['results'][0]['target'], 'lời chào')
+
+		with patch('lms_core.services.activities.random.shuffle', lambda values: None), \
+			patch('lms_core.services.activities.random.choice', return_value='meaning_to_word'):
+			second = self.client.post(reverse('learning_activity_session', args=[activity_id]))
+		self.assertNotEqual(second.data['items'][0]['stimulus'], 'hello')
 
 
 class LearnerStudyFlowEndToEndTests(APITestCase):

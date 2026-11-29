@@ -9,6 +9,7 @@ from .models import (
     Assignment, Submission, Vocabulary,
     LearningActivity, LearningActivityAttempt, LearningActivityItem,
 )
+from .kana import ALLOWED_CHARACTERS
 from .services.practice import sync_review_item
 
 User = get_user_model()
@@ -553,7 +554,7 @@ class LearningActivitySerializer(serializers.ModelSerializer):
         model = LearningActivity
         fields = (
             'id', 'course', 'module', 'title', 'description',
-            'activity_type', 'is_published', 'items', 'created_at',
+            'activity_type', 'session_size', 'is_published', 'items', 'created_at',
         )
         read_only_fields = ('id', 'course', 'created_at')
 
@@ -584,8 +585,16 @@ class LearningActivitySerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError({'items': [f'Câu {index} cần ít nhất hai lựa chọn.']})
                 if answer not in options:
                     raise serializers.ValidationError({'items': [f'Đáp án câu {index} phải nằm trong các lựa chọn.']})
-            elif activity_type != LearningActivity.WRITING and options:
+            elif activity_type == LearningActivity.WRITING:
+                if answer not in ALLOWED_CHARACTERS:
+                    raise serializers.ValidationError({
+                        'items': [f'Nội dung {index}: hãy chọn một ký tự hiragana hoặc katakana có sẵn.'],
+                    })
+            elif options:
                 raise serializers.ValidationError({'items': [f'Nội dung {index} không dùng danh sách lựa chọn.']})
+        session_size = attrs.get('session_size', getattr(self.instance, 'session_size', 0) or 0)
+        if session_size is not None and int(session_size) > 50:
+            raise serializers.ValidationError({'session_size': ['Một lượt tối đa 50 câu.']})
         return attrs
 
     def create(self, validated_data):
@@ -621,5 +630,8 @@ class LearningActivitySerializer(serializers.ModelSerializer):
 class LearningActivityAttemptSerializer(serializers.ModelSerializer):
     class Meta:
         model = LearningActivityAttempt
-        fields = ('id', 'activity', 'responses', 'score', 'completed_items', 'total_items', 'submitted_at')
+        fields = (
+            'id', 'activity', 'responses', 'drawn', 'score',
+            'completed_items', 'total_items', 'submitted', 'submitted_at',
+        )
         read_only_fields = fields

@@ -143,8 +143,31 @@ export const courseApi = {
     return response.data;
   },
 
-  submitLearningActivity: async (activityId, responses) => {
-    const response = await api.post(`activities/${activityId}/attempts/`, { responses });
+  submitLearningActivity: async (activityId, responses, attemptId) => {
+    const response = await api.post(`activities/${activityId}/attempts/`, {
+      responses,
+      ...(attemptId ? { attempt_id: attemptId } : {}),
+    });
+    return response.data;
+  },
+
+  startLearningActivitySession: async (activityId) => {
+    const response = await api.post(`activities/${activityId}/session/`);
+    return response.data;
+  },
+
+  getLearningActivityAttempts: async (activityId) => {
+    const response = await api.get(`activities/${activityId}/attempts/`);
+    return response.data;
+  },
+
+  getLearningActivityAttempt: async (activityId, attemptId) => {
+    const response = await api.get(`activities/${activityId}/attempts/${attemptId}/`);
+    return response.data;
+  },
+
+  importLearningActivityBank: async (activityId, csv) => {
+    const response = await api.post(`activities/${activityId}/import/`, { csv });
     return response.data;
   },
 
@@ -324,6 +347,11 @@ export const courseApi = {
 
   createVocabulary: async (courseId, item) => {
     const response = await api.post(`courses/${courseId}/vocabulary/`, item);
+    return response.data;
+  },
+
+  importCourseVocabulary: async (courseId, csv) => {
+    const response = await api.post(`courses/${courseId}/vocabulary/import/`, { csv });
     return response.data;
   },
 

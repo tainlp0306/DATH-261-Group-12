@@ -1,7 +1,9 @@
 """Learning analytics for the LMS.
 
-Retention is one outcome signal (accuracy decayed by time since last practice).
-It is not a spaced-repetition scheduler and does not assign review intervals.
+Retention follows the half-life form in Settles and Meeder (ACL 2016):
+recall = 2 ** (-days / half_life), with half_life = 2 ** (correct - wrong).
+The weights on that feature pair are fixed for this course app. They are not
+the Duolingo estimate. Retention does not assign review intervals.
 """
 
 import logging
@@ -112,17 +114,43 @@ def trailing_low_quizzes(scores, fail_below=None):
     return count
 
 
-def retention_score(attempts, correct, days_since_last_practice, min_attempts=None):
-    """0–100. None when there is not enough practice to judge.
+def half_life_recall(correct, wrong, days_since_last_practice, min_attempts=None):
+    """0–100 recall. None when the item does not have enough judged attempts.
 
-    accuracy * 100 * 0.5 ** (days / 7). A week without practice halves the score.
+    p = 2 ** (-Δ / h) and h = 2 ** (correct - wrong). Settles & Meeder, ACL 2016.
+    A practice that just happened has Δ = 0, so recall is 100.
     """
     minimum = RETENTION_MIN_ATTEMPTS if min_attempts is None else min_attempts
-    if attempts < minimum or days_since_last_practice is None:
+    correct = int(correct)
+    wrong = int(wrong)
+    if correct + wrong < minimum or days_since_last_practice is None:
         return None
-    accuracy = (correct / attempts) if attempts else 0.0
-    days = max(0, days_since_last_practice)
-    return round_half_up(100 * accuracy * (0.5 ** (days / 7)), 1)
+    half_life = 2 ** (correct - wrong)
+    days = max(0, float(days_since_last_practice))
+    return round_half_up(100 * (2 ** (-days / half_life)), 1)
+
+
+def retention_score(attempts, correct, days_since_last_practice, min_attempts=None):
+    """0–100 for one item. `attempts` is the judged total and `correct` the hits."""
+    correct = int(correct or 0)
+    wrong = max(0, int(attempts or 0) - correct)
+    return half_life_recall(correct, wrong, days_since_last_practice, min_attempts)
+
+
+def _score_note(level, reasons, risk_score, parts):
+    if reasons or level == 'ok':
+        return ''
+    named = (
+        ('tiến độ', parts['pace']),
+        ('ngày nghỉ', parts['inactivity']),
+        ('chuỗi quiz', parts['quiz']),
+        ('độ ghi nhớ', parts['retention']),
+    )
+    ranked = [item for item in sorted(named, key=lambda item: item[1], reverse=True) if item[1] > 0]
+    if not ranked:
+        return f'Chưa có luật nào khớp. Điểm rủi ro {risk_score:g} vẫn vượt ngưỡng của mức hiện tại.'
+    detail = ', '.join(f'{label} đóng góp {value:g} điểm' for label, value in ranked[:2])
+    return f'Chưa có luật nào khớp. Điểm rủi ro {risk_score:g} đến từ {detail}.'
 
 
 def classify_risk(metrics, policy=None):
@@ -131,12 +159,15 @@ def classify_risk(metrics, policy=None):
     completion = float(metrics['completion_ratio'])
     inactive_days = int(metrics['days_since_last_active'])
     low_quizzes = int(metrics['consecutive_low_quizzes'])
-    retention = retention_score(
-        int(metrics.get('practice_attempts') or 0),
-        int(metrics.get('practice_correct') or 0),
-        metrics.get('days_since_last_practice'),
-        min_attempts=policy.retention_min_attempts,
-    )
+    if metrics.get('retention_precomputed'):
+        retention = metrics.get('retention_score')
+    else:
+        retention = retention_score(
+            int(metrics.get('practice_attempts') or 0),
+            int(metrics.get('practice_correct') or 0),
+            metrics.get('days_since_last_practice'),
+            min_attempts=policy.retention_min_attempts,
+        )
 
     reasons = []
     if enrolled_days >= policy.min_enrolled_days and completion < policy.low_completion_ratio:
@@ -174,6 +205,12 @@ def classify_risk(metrics, policy=None):
     inactivity_penalty = clamp((inactive_days - 2) / 8, 0, 1)
     quiz_penalty = clamp(low_quizzes / policy.quiz_streak_min, 0, 1) if policy.quiz_streak_min else 0
     retention_penalty = 0 if retention is None else clamp((60 - retention) / 60, 0, 1)
+    risk_parts = {
+        'pace': round_half_up(40 * pace_penalty, 1),
+        'inactivity': round_half_up(25 * inactivity_penalty, 1),
+        'quiz': round_half_up(20 * quiz_penalty, 1),
+        'retention': round_half_up(15 * retention_penalty, 1),
+    }
     risk_score = round_half_up(
         40 * pace_penalty + 25 * inactivity_penalty + 20 * quiz_penalty + 15 * retention_penalty,
         1,
@@ -206,6 +243,8 @@ def classify_risk(metrics, policy=None):
         'practice_attempts': int(metrics.get('practice_attempts') or 0),
         'retention_score': retention,
         'risk_score': risk_score,
+        'risk_parts': risk_parts,
+        'score_note': _score_note(level, reasons, risk_score, risk_parts),
         'risk_level': level,
         'reasons': reasons,
         'suggested_actions': actions,
@@ -224,33 +263,76 @@ def _median(values):
     return (ordered[mid - 1] + ordered[mid]) / 2
 
 
-def _quiz_timeline(events, submissions, practice_attempts):
-    event_assignment_ids = set()
-    timeline = []
+def _quiz_timeline(events, submissions, practice_attempts=None):
+    """Latest official quiz score per assignment. Short practice is not a quiz."""
+    del practice_attempts
+    by_assignment = {}
+    loose = []
     for event in events:
-        if event.event_type != LearningEvent.QUIZ_SUBMITTED:
-            continue
-        if event.payload is None:
+        if event.event_type != LearningEvent.QUIZ_SUBMITTED or event.payload is None:
             continue
         score = event.payload.get('score')
-        assignment_id = event.payload.get('assignment_id')
-        if assignment_id is not None:
-            event_assignment_ids.add(int(assignment_id))
-        if score is None:
+        if score is None or event.occurred_at is None:
             continue
-        timeline.append((event.occurred_at, float(score)))
+        assignment_id = event.payload.get('assignment_id')
+        if assignment_id is None:
+            assignment_id = event.assignment_id
+        entry = (event.occurred_at, float(score))
+        if assignment_id is None:
+            loose.append(entry)
+            continue
+        key = int(assignment_id)
+        current = by_assignment.get(key)
+        if current is None or entry[0] >= current[0]:
+            by_assignment[key] = entry
     for submission in submissions:
         if submission.assignment.assignment_type != 'quiz' or submission.score is None:
             continue
-        if submission.assignment_id in event_assignment_ids:
+        when = submission.submitted_at
+        if when is None:
             continue
-        timeline.append((submission.submitted_at, float(submission.score)))
-    for attempt in practice_attempts:
-        if attempt.kind != PracticeAttempt.QUIZ or attempt.score is None or attempt.attempted_at is None:
-            continue
-        timeline.append((attempt.attempted_at, float(attempt.score)))
+        entry = (when, float(submission.score))
+        current = by_assignment.get(submission.assignment_id)
+        if current is None or entry[0] > current[0]:
+            by_assignment[submission.assignment_id] = entry
+    timeline = list(by_assignment.values()) + loose
     timeline.sort(key=lambda item: (item[0], item[1]))
     return timeline
+
+
+def mean_item_retention(attempts, policy, today):
+    """Mean half-life recall across items that have enough judged history."""
+    groups = {}
+    for attempt in attempts:
+        if attempt.attempted_at is None or attempt.kind == PracticeAttempt.WRITING:
+            continue
+        if (
+            attempt.activity_id
+            and attempt.kind in (PracticeAttempt.QUIZ, PracticeAttempt.VOCABULARY)
+            and attempt.score is not None
+        ):
+            key = ('activity', attempt.activity_id)
+            correct = float(attempt.score) >= policy.quiz_fail_below
+        elif attempt.vocabulary_id and attempt.is_correct is not None:
+            key = ('vocabulary', attempt.vocabulary_id)
+            correct = bool(attempt.is_correct)
+        else:
+            continue
+        bucket = groups.setdefault(key, {'correct': 0, 'wrong': 0, 'last': None})
+        bucket['correct' if correct else 'wrong'] += 1
+        if bucket['last'] is None or attempt.attempted_at > bucket['last']:
+            bucket['last'] = attempt.attempted_at
+    scores = []
+    for bucket in groups.values():
+        days = (today - local_date(bucket['last'])).days
+        score = half_life_recall(
+            bucket['correct'], bucket['wrong'], days, policy.retention_min_attempts,
+        )
+        if score is not None:
+            scores.append(score)
+    if not scores:
+        return None
+    return round_half_up(sum(scores) / len(scores), 1)
 
 
 def _judged_practice(attempts, policy):
@@ -347,6 +429,7 @@ def analyze_course(course, now=None):
         scores = [score for _, score in timeline]
         judged = _judged_practice(own_practice, policy)
         last_practice = max((when for when, _correct in judged), default=None)
+        item_retention = mean_item_retention(own_practice, policy, today)
         metrics = classify_risk({
             'enrolled_days': (today - local_date(enrollment.enrolled_at)).days,
             'completion_ratio': completion,
@@ -359,6 +442,8 @@ def analyze_course(course, now=None):
             'days_since_last_practice': (
                 (today - local_date(last_practice)).days if last_practice else None
             ),
+            'retention_precomputed': True,
+            'retention_score': item_retention,
         }, policy)
         full_name = f'{student.first_name} {student.last_name}'.strip() or student.username
         metrics.update({
