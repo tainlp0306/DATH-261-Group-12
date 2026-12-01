@@ -21,6 +21,7 @@ from datetime import timedelta
 import json
 import logging
 import secrets
+from rest_framework.exceptions import PermissionDenied
 from smtplib import SMTPException
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.exceptions import ValidationError as DRFValidationError
@@ -37,15 +38,26 @@ from .serializers import (
     LessonSerializer, EnrollmentSerializer, LessonProgressSerializer,
     CommentSerializer, QuizSerializer, QuestionSerializer, TestSerializer,
     TestSubmissionSerializer, NotificationSerializer, ReportSerializer,
-    AdminLogSerializer, AssignmentSerializer, SubmissionSerializer,
+    AdminLogSerializer, AssignmentSerializer, SubmissionSerializer, VocabularySerializer,
 )
 from .permissions import IsAdmin, IsCourseOwnerOrAdmin, IsInstructor, IsInstructorOrAdmin
+
+
+def user_manages_course(user, course):
+    if not getattr(user, 'is_authenticated', False):
+        return False
+    if user.role == 'admin':
+        return True
+    return user.role == 'instructor' and course.instructor_id == user.id
+
+
 from .models import (
     AdminLog, Comment, Course, EmailOTP, Enrollment, Lesson, LessonPage, LessonProgress, LoginEvent, Module,
     Notification, Quiz, Question, QuizSubmission, Report, Test, TestSubmission, User,
-    Assignment, Submission, LearnerAccessSession,
+    Assignment, Submission, Vocabulary, PracticeLog, LearnerAccessSession,
 )
-from .analytics import log_learning_event
+from .services.analytics import log_learning_event
+from .services.practice import choose_next_item, grade_practice_answer, record_schedule
 from .email_backends import EmailDeliveryError
 
 User = get_user_model()
@@ -581,7 +593,6 @@ class CoursePagination(PageNumberPagination):
 
 
 class CourseListCreateView(generics.ListCreateAPIView):
-    queryset = Course.objects.filter(is_published=True) 
     serializer_class = CourseSerializer
     pagination_class = CoursePagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
@@ -615,6 +626,20 @@ class CourseListCreateView(generics.ListCreateAPIView):
 
     def perform_create(self, serializer):
         serializer.save(instructor=self.request.user)
+
+
+class InstructorCourseListView(generics.ListAPIView):
+    """Courses the signed-in instructor owns, including unpublished drafts."""
+
+    serializer_class = CourseSerializer
+    permission_classes = [IsInstructorOrAdmin]
+    pagination_class = None
+
+    def get_queryset(self):
+        queryset = Course.objects.select_related('instructor').order_by('-created_at')
+        if self.request.user.role == 'admin':
+            return queryset
+        return queryset.filter(instructor=self.request.user)
 
 
 class InstructorCourseOptionsView(generics.ListAPIView):
@@ -658,7 +683,8 @@ class CourseDetailView(generics.RetrieveUpdateDestroyAPIView):
         if user.role == 'admin':
             return queryset
         if self.request.method in ('PUT', 'PATCH', 'DELETE'):
-            return queryset.filter(instructor=user)
+            visible_courses = Q(is_published=True) | Q(instructor=user)
+            return queryset.filter(visible_courses).distinct()
         visible_courses = Q(is_published=True) | Q(enrollments__student=user)
         if user.role == 'instructor':
             visible_courses |= Q(instructor=user)
@@ -699,6 +725,8 @@ class CourseDetailView(generics.RetrieveUpdateDestroyAPIView):
             )
 
     def perform_destroy(self, instance):
+        if not user_manages_course(self.request.user, instance):
+            raise PermissionDenied('Bạn không có quyền xóa khóa học này.')
         if self.request.user.role == 'admin':
             AdminLog.objects.create(
                 admin=self.request.user,
@@ -781,9 +809,11 @@ class EnrollmentListCreateView(generics.ListCreateAPIView):
             course = Course.objects.get(id=course_id)
         except Course.DoesNotExist:
             return Response({"error": "Khóa học không tồn tại"}, status=status.HTTP_404_NOT_FOUND)
-        if not course.is_published:
-            return Response({"error": "Không thể đăng ký khóa học chưa xuất bản."}, status=status.HTTP_400_BAD_REQUEST)
-
+        if not course.is_published and not user_manages_course(request.user, course):
+            return Response(
+                {"error": "Khóa học chưa được xuất bản."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         if Enrollment.objects.filter(student=request.user, course=course).exists():
             return Response({"message": "Bạn đã đăng ký khóa học này rồi"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -869,6 +899,10 @@ class LessonProgressUpdateView(APIView):
         progress.last_position = request.data.get('last_position', progress.last_position)
         if last_page is not None:
             progress.last_page = last_page
+        if progress.is_completed and not was_completed:
+            progress.completed_at = timezone.now()
+        elif not progress.is_completed:
+            progress.completed_at = None
         progress.save()
         if progress.is_completed and not was_completed:
             log_learning_event(
@@ -942,7 +976,7 @@ class AdminCourseListView(generics.ListAPIView):
 
 
 class ModuleDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Module.objects.all()
+    queryset = Module.objects.select_related('course')
     serializer_class = ModuleSerializer
     permission_classes = [IsCourseOwnerOrAdmin]
 
@@ -977,7 +1011,7 @@ class ModuleDetailView(generics.RetrieveUpdateDestroyAPIView):
         instance.delete()
 
 class LessonDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Lesson.objects.all()
+    queryset = Lesson.objects.select_related('module__course')
     serializer_class = LessonSerializer
 
     def get_queryset(self):
@@ -1924,25 +1958,26 @@ class SubmitAssignmentView(APIView):
                 if normalized_answers[str(question.id)] == question.correct_option.upper()
             )
             score = round(correct_count / len(questions) * 10, 2)
-            submission.score = score
-            submission.feedback = 'Hệ thống chấm tự động'
-            submission.answers = normalized_answers
-            submission.status = 'submitted'
-            submission.submitted_at = now
-            submission.save(update_fields=['score', 'feedback', 'answers', 'status', 'submitted_at'])
-            log_learning_event(
-                actor=request.user,
-                course=assignment.course,
-                assignment=assignment,
-                event_type='quiz_submitted',
-                payload={
-                    'assignment_id': assignment.id,
-                    'score': score,
-                    'correct_count': correct_count,
-                    'total_questions': len(questions),
-                    'attempt_number': submission.attempt_number,
-                },
-            )
+            with transaction.atomic():
+                submission.score = score
+                submission.feedback = 'Hệ thống chấm tự động'
+                submission.answers = normalized_answers
+                submission.status = 'submitted'
+                submission.submitted_at = now
+                submission.save(update_fields=['score', 'feedback', 'answers', 'status', 'submitted_at'])
+                log_learning_event(
+                    actor=request.user,
+                    course=assignment.course,
+                    assignment=assignment,
+                    event_type='quiz_submitted',
+                    payload={
+                        'assignment_id': assignment.id,
+                        'score': score,
+                        'correct_count': correct_count,
+                        'total_questions': len(questions),
+                        'attempt_number': submission.attempt_number,
+                    },
+                )
             review_available = assignment.review_available(submission.submitted_at)
             result = {
                 'id': submission.id,
@@ -1981,3 +2016,110 @@ class SubmitAssignmentView(APIView):
         return Response(SubmissionSerializer(
             submission, context={'request': request},
         ).data, status=status.HTTP_201_CREATED)
+
+
+def practice_answer_matches(vocabulary, answer):
+    normalized = ''.join(str(answer).split()).casefold()
+    if not normalized:
+        return False
+    targets = {''.join(vocabulary.word.split()).casefold()}
+    if vocabulary.romaji:
+        targets.add(''.join(vocabulary.romaji.split()).casefold())
+    return normalized in targets
+
+
+class CourseVocabularyListCreateView(generics.ListCreateAPIView):
+    serializer_class = VocabularySerializer
+    permission_classes = [IsAuthenticated]
+    pagination_class = None
+
+    def get_course(self):
+        return get_object_or_404(Course, pk=self.kwargs['course_id'])
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['hide_answers'] = not user_manages_course(self.request.user, self.get_course())
+        return context
+
+    def get_queryset(self):
+        course = self.get_course()
+        user = self.request.user
+        enrolled = Enrollment.objects.filter(student=user, course=course).exists()
+        if not enrolled and not user_manages_course(user, course):
+            raise PermissionDenied('Bạn cần ghi danh hoặc phụ trách khóa học để luyện tập.')
+        return Vocabulary.objects.filter(course=course, in_queue=True).order_by('id')
+
+    def perform_create(self, serializer):
+        course = self.get_course()
+        if not user_manages_course(self.request.user, course):
+            raise PermissionDenied('Bạn không có quyền thêm nội dung luyện tập.')
+        serializer.save(course=course)
+
+
+class PracticeAttemptView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, vocabulary_id):
+        vocabulary = get_object_or_404(
+            Vocabulary.objects.select_related('course'),
+            pk=vocabulary_id,
+        )
+        course = vocabulary.course
+        enrolled = Enrollment.objects.filter(student=request.user, course=course).exists()
+        if not enrolled and not user_manages_course(request.user, course):
+            raise PermissionDenied('Bạn cần ghi danh để nộp bài luyện tập.')
+
+        if not vocabulary.in_queue:
+            return Response({'detail': 'Mục này không nằm trong hàng đợi ôn tập.'}, status=status.HTTP_404_NOT_FOUND)
+
+        answer = request.data.get('answer', '')
+        if not str(answer).strip():
+            return Response({'answer': ['Nhập câu trả lời.']}, status=status.HTTP_400_BAD_REQUEST)
+
+        is_correct = grade_practice_answer(vocabulary, answer)
+        practice = PracticeLog.objects.create(
+            student=request.user,
+            vocabulary=vocabulary,
+            is_correct=is_correct,
+        )
+        schedule = record_schedule(request.user, vocabulary, is_correct)
+        log_learning_event(
+            actor=request.user,
+            course=course,
+            event_type='practice_attempt',
+            payload={
+                'vocabulary_id': vocabulary.id,
+                'kind': vocabulary.kind,
+                'is_correct': is_correct,
+            },
+        )
+        attempt_count = PracticeLog.objects.filter(
+            student=request.user,
+            vocabulary=vocabulary,
+        ).count()
+        return Response({
+            'id': practice.id,
+            'is_correct': is_correct,
+            'attempt_count': attempt_count,
+            'interval_days': schedule.interval_days,
+            'due_at': schedule.due_at,
+            'message': 'Đúng.' if is_correct else 'Chưa đúng. Bạn có thể luyện lại.',
+        }, status=status.HTTP_201_CREATED)
+
+
+class NextPracticeItemView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, course_id):
+        course = get_object_or_404(Course, pk=course_id)
+        enrolled = Enrollment.objects.filter(student=request.user, course=course).exists()
+        if not enrolled and not user_manages_course(request.user, course):
+            raise PermissionDenied('Bạn cần ghi danh hoặc phụ trách khóa học để luyện tập.')
+        item, reason = choose_next_item(request.user, course)
+        if item is None:
+            return Response({'item': None, 'reason': None})
+        payload = VocabularySerializer(
+            item,
+            context={'request': request, 'hide_answers': not user_manages_course(request.user, course)},
+        ).data
+        return Response({'item': payload, 'reason': reason})

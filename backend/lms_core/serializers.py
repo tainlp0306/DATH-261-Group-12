@@ -6,8 +6,11 @@ from django.utils import timezone
 from .models import (
     AdminLog, Comment, Course, Enrollment, Lesson, LessonProgress, Module,
     LessonPage, Notification, Question, Quiz, QuizSubmission, Report, Test, TestSubmission,
-    Assignment, Submission, LearningActivity, LearningActivityAttempt, LearningActivityItem,
+    Assignment, Submission, Vocabulary,
+    LearningActivity, LearningActivityAttempt, LearningActivityItem,
 )
+from .kana import ALLOWED_CHARACTERS
+from .services.practice import sync_review_item
 
 User = get_user_model()
 
@@ -199,6 +202,53 @@ class CourseOutlineSerializer(CourseSerializer):
     class Meta(CourseSerializer.Meta):
         fields = CourseSerializer.Meta.fields
 
+class VocabularySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Vocabulary
+        fields = (
+            'id', 'course', 'word', 'meaning', 'romaji', 'prompt', 'options',
+            'kind', 'stroke_data', 'in_queue',
+        )
+        read_only_fields = ('course', 'in_queue')
+
+    def validate(self, attrs):
+        kind = attrs.get('kind', getattr(self.instance, 'kind', Vocabulary.TYPING))
+        word = str(attrs.get('word', getattr(self.instance, 'word', ''))).strip()
+        prompt = str(attrs.get('prompt', getattr(self.instance, 'prompt', ''))).strip()
+        options = attrs.get('options', getattr(self.instance, 'options', []) or [])
+        if kind in (Vocabulary.TYPING, Vocabulary.STROKE) and not word:
+            raise serializers.ValidationError({'word': ['Nội dung luyện tập không được để trống.']})
+        if kind == Vocabulary.THEORY:
+            if not prompt:
+                raise serializers.ValidationError({'prompt': ['Câu hỏi không được để trống.']})
+            if not word:
+                raise serializers.ValidationError({'word': ['Đáp án ngắn không được để trống.']})
+        if kind == Vocabulary.CHOICE:
+            cleaned = []
+            for option in options:
+                text = str(option).strip()
+                if text and text not in cleaned:
+                    cleaned.append(text)
+            if len(cleaned) < 2:
+                raise serializers.ValidationError({'options': ['Cần ít nhất hai lựa chọn.']})
+            if word not in cleaned:
+                raise serializers.ValidationError({'word': ['Đáp án đúng phải nằm trong các lựa chọn.']})
+            attrs['options'] = cleaned
+        elif options:
+            attrs['options'] = []
+        if 'word' in attrs:
+            attrs['word'] = word
+        if 'prompt' in attrs:
+            attrs['prompt'] = prompt
+        return attrs
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if self.context.get('hide_answers') and instance.kind in (Vocabulary.THEORY, Vocabulary.CHOICE):
+            data.pop('word', None)
+        return data
+
+
 class EnrollmentSerializer(serializers.ModelSerializer):
     course_title = serializers.ReadOnlyField(source='course.title')
 
@@ -286,8 +336,7 @@ class AssignmentQuestionSerializer(serializers.ModelSerializer):
         model = Question
         fields = [
             'id', 'content', 'option_a', 'option_b', 'option_c', 'option_d',
-            'correct_option', 'explanation', 'attachment',
-        ]
+            'correct_option', 'explanation', 'attachment', 'add_to_review',        ]
         read_only_fields = ['id']
         extra_kwargs = {
             'correct_option': {'write_only': True},
@@ -382,6 +431,8 @@ class AssignmentSerializer(serializers.ModelSerializer):
         Question.objects.bulk_create([
             Question(assignment=assignment, **question) for question in questions
         ])
+        for question in assignment.questions.all():
+            sync_review_item(question)
         return assignment
 
     @transaction.atomic
@@ -403,7 +454,8 @@ class AssignmentSerializer(serializers.ModelSerializer):
                     question = Question.objects.create(assignment=instance, **values)
             for removed in existing[len(questions):]:
                 removed.delete()
-
+            for question in instance.questions.all():
+                sync_review_item(question)
             current_questions = list(Question.objects.filter(assignment=instance))
             if current_questions:
                 for submission in instance.submissions.all():
@@ -502,7 +554,7 @@ class LearningActivitySerializer(serializers.ModelSerializer):
         model = LearningActivity
         fields = (
             'id', 'course', 'module', 'title', 'description',
-            'activity_type', 'is_published', 'items', 'created_at',
+            'activity_type', 'session_size', 'is_published', 'items', 'created_at',
         )
         read_only_fields = ('id', 'course', 'created_at')
 
@@ -533,8 +585,16 @@ class LearningActivitySerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError({'items': [f'Câu {index} cần ít nhất hai lựa chọn.']})
                 if answer not in options:
                     raise serializers.ValidationError({'items': [f'Đáp án câu {index} phải nằm trong các lựa chọn.']})
-            elif activity_type != LearningActivity.WRITING and options:
+            elif activity_type == LearningActivity.WRITING:
+                if answer not in ALLOWED_CHARACTERS:
+                    raise serializers.ValidationError({
+                        'items': [f'Nội dung {index}: hãy chọn một ký tự hiragana hoặc katakana có sẵn.'],
+                    })
+            elif options:
                 raise serializers.ValidationError({'items': [f'Nội dung {index} không dùng danh sách lựa chọn.']})
+        session_size = attrs.get('session_size', getattr(self.instance, 'session_size', 0) or 0)
+        if session_size is not None and int(session_size) > 50:
+            raise serializers.ValidationError({'session_size': ['Một lượt tối đa 50 câu.']})
         return attrs
 
     def create(self, validated_data):
@@ -570,5 +630,8 @@ class LearningActivitySerializer(serializers.ModelSerializer):
 class LearningActivityAttemptSerializer(serializers.ModelSerializer):
     class Meta:
         model = LearningActivityAttempt
-        fields = ('id', 'activity', 'responses', 'score', 'completed_items', 'total_items', 'submitted_at')
+        fields = (
+            'id', 'activity', 'responses', 'drawn', 'score',
+            'completed_items', 'total_items', 'submitted', 'submitted_at',
+        )
         read_only_fields = fields

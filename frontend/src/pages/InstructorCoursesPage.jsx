@@ -32,9 +32,7 @@ const InstructorCoursesPage = () => {
     try {
       setLoading(true);
       const data = await courseApi.getInstructorCourses();
-      const coursesList = Array.isArray(data) ? data : data?.results || [];
-      setCourses(coursesList);
-    } catch (err) {
+      setCourses(Array.isArray(data) ? data : data?.results || []);    } catch (err) {
       console.error('Failed to load courses:', err);
       showToast('Không thể tải danh sách khóa học.', 'error');
     } finally {

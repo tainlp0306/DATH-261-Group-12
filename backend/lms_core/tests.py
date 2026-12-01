@@ -23,8 +23,8 @@ from .email_backends import EmailDeliveryError, MailjetEmailBackend
 from .models import (
 	AdminLog, Assignment, Comment, Course, EmailOTP, Enrollment, Intervention, LearnerAccessSession, LearningActivity,
 	LearningActivityAttempt, LearningActivityItem, LearningEvent, Lesson, LessonProgress,
-	LoginEvent, Module, Notification, Question, Report, Submission, Test, TestSubmission,
-)
+	LoginEvent, Module, Notification, PracticeLog, PracticeSchedule, Question, Report, Submission, Test, TestSubmission,
+	Vocabulary,)
 
 User = get_user_model()
 
@@ -243,6 +243,108 @@ class AdminUserDeletionTests(APITestCase):
 		self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 		self.assertTrue(User.objects.filter(pk=self.admin.pk).exists())
 
+
+class InstructorDraftCourseTests(APITestCase):
+	def setUp(self):
+		self.instructor = User.objects.create_user(
+			username='draft-instructor', password='test-password', role='instructor'
+		)
+		self.other = User.objects.create_user(
+			username='other-draft-instructor', password='test-password', role='instructor'
+		)
+		self.learner = User.objects.create_user(
+			username='draft-learner', password='test-password', role='learner'
+		)
+		self.draft = Course.objects.create(
+			title='Unpublished kanji', description='Hidden draft',
+			instructor=self.instructor, is_published=False,
+		)
+		self.published = Course.objects.create(
+			title='Published kana', description='Visible course',
+			instructor=self.instructor, is_published=True,
+		)
+
+	def test_catalog_hides_unpublished_courses(self):
+		response = self.client.get(reverse('course_list_create'))
+		titles = [course['title'] for course in response.data['results']]
+		self.assertIn('Published kana', titles)
+		self.assertNotIn('Unpublished kanji', titles)
+
+	def test_instructor_lists_own_unpublished_courses(self):
+		self.client.force_authenticate(self.instructor)
+		response = self.client.get(reverse('instructor_course_list'))
+		self.assertEqual(response.status_code, status.HTTP_200_OK)
+		titles = {course['title'] for course in response.data}
+		self.assertEqual(titles, {'Unpublished kanji', 'Published kana'})
+
+		self.client.force_authenticate(self.other)
+		response = self.client.get(reverse('instructor_course_list'))
+		self.assertEqual(response.data, [])
+
+	def test_anonymous_cannot_create_a_course(self):
+		response = self.client.post(
+			reverse('course_list_create'),
+			{'title': 'Sneaky', 'description': 'Should fail', 'is_published': True},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+	def test_learner_cannot_enrol_in_unpublished_course(self):
+		self.client.force_authenticate(self.learner)
+		response = self.client.post(
+			reverse('enrollment_list_create'),
+			{'course': self.draft.pk},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+		self.assertFalse(Enrollment.objects.filter(student=self.learner, course=self.draft).exists())
+
+	def test_prerequisites_can_be_cleared_and_accept_several_courses(self):
+		first = Course.objects.create(title='First', description='A', instructor=self.instructor, is_published=True)
+		second = Course.objects.create(title='Second', description='B', instructor=self.instructor, is_published=True)
+		self.client.force_authenticate(self.instructor)
+		response = self.client.put(
+			reverse('course_detail', args=[self.draft.pk]),
+			{
+				'title': self.draft.title,
+				'description': self.draft.description,
+				'is_published': False,
+				'prerequisites': [first.pk, second.pk],
+			},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_200_OK)
+		self.assertCountEqual(response.data['prerequisites'], [first.pk, second.pk])
+
+		response = self.client.put(
+			reverse('course_detail', args=[self.draft.pk]),
+			{
+				'title': self.draft.title,
+				'description': self.draft.description,
+				'is_published': False,
+				'prerequisites': [],
+			},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_200_OK)
+		self.assertEqual(response.data['prerequisites'], [])
+		self.assertEqual(self.draft.prerequisites.count(), 0)
+
+	def test_other_instructor_cannot_edit_or_add_a_module(self):
+		self.client.force_authenticate(self.other)
+		response = self.client.put(
+			reverse('course_detail', args=[self.published.pk]),
+			{'title': 'Hijacked', 'description': 'Nope', 'is_published': True},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+		response = self.client.post(
+			reverse('module_create'),
+			{'course': self.draft.pk, 'title': 'Stolen chapter', 'order': 1},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+		self.assertFalse(Module.objects.filter(course=self.draft).exists())
 
 class CourseOwnershipRegressionTests(APITestCase):
 	def setUp(self):
@@ -1413,6 +1515,198 @@ class AssignmentAssessmentApiTests(APITestCase):
 		self.assertTrue(Notification.objects.filter(user=self.learner, course=self.course).exists())
 
 
+class PracticeApiTests(APITestCase):
+	def setUp(self):
+		self.instructor = User.objects.create_user(
+			username='practice-instructor', password='test-password', role='instructor'
+		)
+		self.learner = User.objects.create_user(
+			username='practice-learner', password='test-password', role='learner'
+		)
+		self.outsider = User.objects.create_user(
+			username='practice-outsider', password='test-password', role='learner'
+		)
+		self.course = Course.objects.create(
+			title='Practice course', description='Typing and stroke',
+			instructor=self.instructor, is_published=True,
+		)
+		Enrollment.objects.create(student=self.learner, course=self.course)
+
+	def test_instructor_adds_item_and_learner_retries_until_correct(self):
+		self.client.force_authenticate(self.instructor)
+		response = self.client.post(
+			reverse('course_vocabulary', args=[self.course.pk]),
+			{'word': 'こんにちは', 'meaning': 'xin chào', 'romaji': 'konnichiwa', 'kind': 'typing'},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+		vocabulary = Vocabulary.objects.get(pk=response.data['id'])
+
+		self.client.force_authenticate(self.outsider)
+		response = self.client.post(
+			reverse('practice_attempt', args=[vocabulary.pk]),
+			{'answer': 'こんにちは'},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+		self.client.force_authenticate(self.learner)
+		response = self.client.post(
+			reverse('practice_attempt', args=[vocabulary.pk]),
+			{'answer': 'sai'},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+		self.assertFalse(response.data['is_correct'])
+		response = self.client.post(
+			reverse('practice_attempt', args=[vocabulary.pk]),
+			{'answer': 'konnichiwa'},
+			format='json',
+		)
+		self.assertTrue(response.data['is_correct'])
+		self.assertEqual(response.data['attempt_count'], 2)
+		self.assertEqual(PracticeLog.objects.filter(student=self.learner, vocabulary=vocabulary).count(), 2)
+		self.assertTrue(LearningEvent.objects.filter(
+			actor=self.learner, course=self.course, event_type='practice_attempt',
+		).exists())
+
+	def test_other_instructor_cannot_add_vocabulary(self):
+		other = User.objects.create_user(
+			username='practice-other', password='test-password', role='instructor'
+		)
+		self.client.force_authenticate(other)
+		response = self.client.post(
+			reverse('course_vocabulary', args=[self.course.pk]),
+			{'word': '日', 'kind': 'stroke'},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+	def test_four_forms_schedule_and_hide_the_choice_answer(self):
+		self.client.force_authenticate(self.instructor)
+		choice = self.client.post(
+			reverse('course_vocabulary', args=[self.course.pk]),
+			{
+				'kind': 'choice',
+				'prompt': 'Từ nào nghĩa là xin chào?',
+				'word': 'Hello',
+				'options': ['Hello', 'Goodbye', 'Please'],
+			},
+			format='json',
+		)
+		self.assertEqual(choice.status_code, status.HTTP_201_CREATED)
+		self.assertEqual(choice.data['word'], 'Hello')
+		theory = self.client.post(
+			reverse('course_vocabulary', args=[self.course.pk]),
+			{'kind': 'theory', 'prompt': '2 + 2 bằng mấy?', 'word': '4'},
+			format='json',
+		)
+		self.assertEqual(theory.status_code, status.HTTP_201_CREATED)
+		stroke = self.client.post(
+			reverse('course_vocabulary', args=[self.course.pk]),
+			{'kind': 'stroke', 'word': '日'},
+			format='json',
+		)
+		self.assertEqual(stroke.status_code, status.HTTP_201_CREATED)
+
+		self.client.force_authenticate(self.learner)
+		visible = self.client.get(reverse('course_vocabulary', args=[self.course.pk]))
+		choice_row = next(row for row in visible.data if row['id'] == choice.data['id'])
+		self.assertNotIn('word', choice_row)
+		self.assertEqual(choice_row['options'], ['Hello', 'Goodbye', 'Please'])
+
+		wrong = self.client.post(
+			reverse('practice_attempt', args=[choice.data['id']]),
+			{'answer': 'Goodbye'},
+			format='json',
+		)
+		self.assertFalse(wrong.data['is_correct'])
+		self.assertNotIn('word', wrong.data)
+		self.assertEqual(wrong.data['interval_days'], 1)
+		missed = PracticeSchedule.objects.get(student=self.learner, vocabulary_id=choice.data['id'])
+		self.assertLessEqual(missed.due_at, timezone.now())
+
+		right = self.client.post(
+			reverse('practice_attempt', args=[theory.data['id']]),
+			{'answer': '4'},
+			format='json',
+		)
+		self.assertTrue(right.data['is_correct'])
+		self.assertEqual(right.data['interval_days'], 1)
+		drawn = self.client.post(
+			reverse('practice_attempt', args=[stroke.data['id']]),
+			{'answer': '日'},
+			format='json',
+		)
+		self.assertTrue(drawn.data['is_correct'])
+
+		nxt = self.client.get(reverse('practice_next', args=[self.course.pk]))
+		self.assertEqual(nxt.data['reason'], 'due')
+		self.assertEqual(nxt.data['item']['id'], choice.data['id'])
+		self.assertNotIn('word', nxt.data['item'])
+
+	def test_practice_bank_csv_adds_word_and_meaning(self):
+		self.client.force_authenticate(self.instructor)
+		response = self.client.post(
+			reverse('course_vocabulary_import', args=[self.course.pk]),
+			{'csv': 'word,meaning,romaji\nhello,xin chào,\n,thiếu từ,\ngoodbye,tạm biệt,\n'},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+		self.assertEqual(response.data['added'], 2)
+		self.assertTrue(response.data['errors'])
+		words = set(Vocabulary.objects.filter(course=self.course).values_list('word', flat=True))
+		self.assertIn('hello', words)
+		self.assertIn('goodbye', words)
+
+	def test_next_item_uses_retention_when_nothing_is_due(self):
+		strong = Vocabulary.objects.create(course=self.course, word='strong', kind='typing')
+		weak = Vocabulary.objects.create(course=self.course, word='weak', kind='typing')
+		now = timezone.now()
+		for item, when in ((strong, now), (weak, now - timedelta(days=7))):
+			for _index in range(5):
+				log = PracticeLog.objects.create(student=self.learner, vocabulary=item, is_correct=True)
+				PracticeLog.objects.filter(pk=log.pk).update(attempt_date=when)
+			PracticeSchedule.objects.create(
+				student=self.learner, vocabulary=item, due_at=now + timedelta(days=30), interval_days=7,
+			)
+		self.client.force_authenticate(self.learner)
+		response = self.client.get(reverse('practice_next', args=[self.course.pk]))
+		self.assertEqual(response.data['reason'], 'retention')
+		self.assertEqual(response.data['item']['id'], weak.pk)
+
+	def test_only_marked_exam_questions_enter_the_review_queue(self):
+		self.client.force_authenticate(self.instructor)
+		created = self.client.post(
+			reverse('course_assignments', args=[self.course.pk]),
+			{
+				'title': 'Kiểm tra',
+				'description': 'Giữ điểm và hạn nộp.',
+				'assignment_type': 'quiz',
+				'deadline': (timezone.now() + timedelta(days=3)).isoformat(),
+				'questions': [
+					{
+						'content': 'Câu được ôn',
+						'option_a': 'A1', 'option_b': 'B1', 'option_c': 'C1', 'option_d': 'D1',
+						'correct_option': 'A', 'add_to_review': True,
+					},
+					{
+						'content': 'Câu không ôn',
+						'option_a': 'A2', 'option_b': 'B2', 'option_c': 'C2', 'option_d': 'D2',
+						'correct_option': 'B', 'add_to_review': False,
+					},
+				],
+			},
+			format='json',
+		)
+		self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+		self.assertEqual(Assignment.objects.get(pk=created.data['id']).deadline.date(), (timezone.now() + timedelta(days=3)).date())
+		queued = Vocabulary.objects.filter(course=self.course, in_queue=True, source_question__isnull=False)
+		self.assertEqual(queued.count(), 1)
+		self.assertEqual(queued.get().prompt, 'Câu được ôn')
+		self.assertEqual(queued.get().word, 'A1')
+		self.assertEqual(queued.get().kind, 'choice')
+
 class AdvancedComponentsApiTests(APITestCase):
 	def setUp(self):
 		self.instructor = User.objects.create_user(
@@ -1489,11 +1783,12 @@ class AdvancedComponentsApiTests(APITestCase):
 		self.assertEqual(response.status_code, status.HTTP_200_OK)
 		self.assertEqual(response.data['enrolled_count'], 1)
 		row = response.data['students'][0]
-		self.assertEqual(row['risk_level'], 'at_risk')
-		self.assertIn('quiz_failures', [reason['code'] for reason in row['reasons']])
-		self.assertEqual(row['quiz_count'], 3)
+		self.assertNotIn('consecutive_quiz_failures', [reason['code'] for reason in row['reasons']])
+		self.assertEqual(row['quiz_count'], 2)
+		self.assertEqual(row['consecutive_low_quizzes'], 2)
+		self.assertIn('risk_parts', row)
 		self.assertEqual(len(response.data['weekly_progress']), 8)
-		self.assertAlmostEqual(response.data['weekly_progress'][-1]['mean_quiz_score'], 3.0)
+		self.assertAlmostEqual(response.data['weekly_progress'][-1]['mean_quiz_score'], 3.5)
 
 		self.client.force_authenticate(self.other_instructor)
 		self.assertEqual(
@@ -1501,6 +1796,32 @@ class AdvancedComponentsApiTests(APITestCase):
 			status.HTTP_403_FORBIDDEN,
 		)
 
+	def test_low_completion_is_not_marked_on_track(self):
+		Lesson.objects.create(module=self.module, title='Lesson three')
+		Enrollment.objects.filter(pk=self.enrollment.pk).update(
+			enrolled_at=timezone.now() - timedelta(days=14),
+		)
+		progress = LessonProgress.objects.create(
+			student=self.learner, lesson=self.lesson, is_completed=True,
+		)
+		LessonProgress.objects.filter(pk=progress.pk).update(updated_at=timezone.now())
+		self.client.force_authenticate(self.instructor)
+		response = self.client.get(reverse('course_analytics', args=[self.course.pk]))
+		row = response.data['students'][0]
+		self.assertIn('low_completion_after_two_weeks', [reason['code'] for reason in row['reasons']])
+		self.assertEqual(row['risk_level'], 'at_risk')
+
+	def test_page_update_does_not_move_completion_time(self):
+		self.client.force_authenticate(self.learner)
+		url = reverse('lesson_progress_update', args=[self.lesson.pk])
+		self.client.post(url, {'is_completed': True, 'last_page': 1}, format='json')
+		progress = LessonProgress.objects.get(student=self.learner, lesson=self.lesson)
+		original = progress.completed_at
+		self.assertIsNotNone(original)
+		self.client.post(url, {'is_completed': True, 'last_page': 2}, format='json')
+		progress.refresh_from_db()
+		self.assertEqual(progress.completed_at, original)
+		self.assertEqual(progress.last_page, 2)
 	def test_instructor_intervention_notifies_at_risk_student_once_per_24_hours(self):
 		Enrollment.objects.filter(pk=self.enrollment.pk).update(
 			enrolled_at=timezone.now() - timedelta(days=18),
@@ -1669,3 +1990,220 @@ class AdvancedComponentsApiTests(APITestCase):
 			LearningActivityAttempt.objects.get(pk=attempt.data['id']).responses[0]['strokes'][0],
 			[[0.1, 0.1], [0.5, 0.5], [0.9, 0.8]],
 		)
+
+	def test_bank_import_draws_unseen_items_and_keeps_history(self):
+		from unittest.mock import patch
+
+		self.client.force_authenticate(self.instructor)
+		created = self.client.post(
+			reverse('course_learning_activities', args=[self.course.pk]),
+			{
+				'title': 'Word bank',
+				'activity_type': 'vocabulary',
+				'session_size': 1,
+				'is_published': True,
+				'items': [
+					{'prompt': 'lời chào', 'answer': 'hello'},
+					{'prompt': 'tạm biệt', 'answer': 'goodbye'},
+				],
+			},
+			format='json',
+		)
+		self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+		activity_id = created.data['id']
+		imported = self.client.post(
+			reverse('learning_activity_import', args=[activity_id]),
+			{'csv': 'prompt,answer,options\nlớp học,classroom,\nSai dòng,,\n'},
+			format='json',
+		)
+		self.assertEqual(imported.status_code, status.HTTP_200_OK, imported.data)
+		self.assertEqual(imported.data['added'], 1)
+		self.assertTrue(imported.data['errors'])
+
+		self.client.force_authenticate(self.learner)
+		with patch('lms_core.services.activities.random.shuffle', lambda values: None), \
+			patch('lms_core.services.activities.random.choice', return_value='word_to_meaning'):
+			first = self.client.post(reverse('learning_activity_session', args=[activity_id]))
+		self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+		self.assertEqual(len(first.data['items']), 1)
+		self.assertEqual(first.data['items'][0]['direction'], 'word_to_meaning')
+		self.assertEqual(first.data['items'][0]['stimulus'], 'hello')
+		submitted = self.client.post(
+			reverse('learning_activity_attempt', args=[activity_id]),
+			{
+				'attempt_id': first.data['attempt_id'],
+				'responses': [{'item_id': first.data['items'][0]['id'], 'answer': 'lời chào'}],
+			},
+			format='json',
+		)
+		self.assertEqual(submitted.status_code, status.HTTP_201_CREATED, submitted.data)
+		self.assertEqual(submitted.data['score'], 10.0)
+		history = self.client.get(reverse('learning_activity_attempt', args=[activity_id]))
+		self.assertEqual(len(history.data), 1)
+		detail = self.client.get(reverse(
+			'learning_activity_attempt_detail',
+			args=[activity_id, submitted.data['id']],
+		))
+		self.assertEqual(detail.status_code, status.HTTP_200_OK)
+		self.assertEqual(detail.data['results'][0]['target'], 'lời chào')
+
+		with patch('lms_core.services.activities.random.shuffle', lambda values: None), \
+			patch('lms_core.services.activities.random.choice', return_value='meaning_to_word'):
+			second = self.client.post(reverse('learning_activity_session', args=[activity_id]))
+		self.assertNotEqual(second.data['items'][0]['stimulus'], 'hello')
+
+
+class LearnerStudyFlowEndToEndTests(APITestCase):
+	"""One learner journey through the public API: enrol, study, sit a quiz, read the score."""
+
+	password = 'test-password'
+
+	def setUp(self):
+		self.instructor = User.objects.create_user(
+			username='flow-instructor', password=self.password, role='instructor',
+		)
+		self.learner = User.objects.create_user(
+			username='flow-learner', email='flow-learner@example.com',
+			password=self.password, role='learner',
+		)
+
+	def authenticate(self, username):
+		response = self.client.post(
+			reverse('token_obtain_pair'),
+			{'username': username, 'password': self.password},
+			format='json',
+		)
+		self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+		self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {response.data["access"]}')
+
+	def test_learner_enrols_studies_submits_quiz_and_reads_score(self):
+		self.authenticate(self.instructor.username)
+		course = self.client.post(
+			reverse('course_list_create'),
+			{
+				'title': 'End-to-end study course',
+				'description': 'A published course used by the main learner flow.',
+				'is_published': True,
+			},
+			format='json',
+		)
+		self.assertEqual(course.status_code, status.HTTP_201_CREATED, course.data)
+		course_id = course.data['id']
+		module = self.client.post(
+			reverse('module_create'),
+			{'course': course_id, 'title': 'Chapter 1', 'order': 1},
+			format='json',
+		)
+		self.assertEqual(module.status_code, status.HTTP_201_CREATED, module.data)
+		lesson = self.client.post(
+			reverse('lesson_create'),
+			{
+				'module': module.data['id'],
+				'title': 'Greetings',
+				'lesson_type': 'text',
+				'content': 'Hello is used to greet someone.',
+				'order': 1,
+				'notify_students': 'false',
+			},
+			format='json',
+		)
+		self.assertEqual(lesson.status_code, status.HTTP_201_CREATED, lesson.data)
+		quiz = self.client.post(
+			reverse('course_assignments', args=[course_id]),
+			{
+				'title': 'Greetings quiz',
+				'assignment_type': 'quiz',
+				'time_limit_minutes': 10,
+				'questions': [
+					{
+						'content': 'Which word is a greeting?',
+						'option_a': 'Goodbye', 'option_b': 'Hello',
+						'option_c': 'Thanks', 'option_d': 'Please',
+						'correct_option': 'B',
+					},
+					{
+						'content': 'Which reply accepts thanks?',
+						'option_a': 'You are welcome', 'option_b': 'Yesterday',
+						'option_c': 'Never', 'option_d': 'Empty',
+						'correct_option': 'A',
+					},
+				],
+			},
+			format='json',
+		)
+		self.assertEqual(quiz.status_code, status.HTTP_201_CREATED, quiz.data)
+		questions = {item['content']: item['id'] for item in quiz.data['questions']}
+		assignment_id = quiz.data['id']
+		lesson_id = lesson.data['id']
+
+		self.authenticate(self.learner.username)
+		catalogue = self.client.get(reverse('course_list_create'), {'search': 'End-to-end study course'})
+		self.assertEqual(catalogue.status_code, status.HTTP_200_OK)
+		self.assertIn(course_id, [item['id'] for item in catalogue.data['results']])
+
+		blocked_progress = self.client.post(
+			reverse('lesson_progress_update', args=[lesson_id]),
+			{'is_completed': True},
+			format='json',
+		)
+		self.assertEqual(blocked_progress.status_code, status.HTTP_403_FORBIDDEN)
+		blocked_quiz = self.client.post(
+			reverse('submit_assignment', args=[assignment_id]),
+			{'answers': {}},
+			format='json',
+		)
+		self.assertEqual(blocked_quiz.status_code, status.HTTP_403_FORBIDDEN)
+
+		enrolled = self.client.post(
+			reverse('enrollment_list_create'),
+			{'course': course_id},
+			format='json',
+		)
+		self.assertEqual(enrolled.status_code, status.HTTP_201_CREATED, enrolled.data)
+		my_courses = self.client.get(reverse('enrollment_list_create'))
+		self.assertEqual(my_courses.data[0]['course'], course_id)
+
+		lesson_detail = self.client.get(reverse('lesson_detail', args=[lesson_id]))
+		self.assertEqual(lesson_detail.status_code, status.HTTP_200_OK)
+		self.assertEqual(lesson_detail.data['content'], 'Hello is used to greet someone.')
+		progress = self.client.post(
+			reverse('lesson_progress_update', args=[lesson_id]),
+			{'last_page': 1, 'is_completed': True},
+			format='json',
+		)
+		self.assertEqual(progress.status_code, status.HTTP_200_OK)
+		self.assertTrue(progress.data['is_completed'])
+		saved_progress = self.client.get(reverse('student_course_progress', args=[course_id]))
+		self.assertEqual(saved_progress.status_code, status.HTTP_200_OK)
+		self.assertTrue(saved_progress.data[0]['is_completed'])
+		self.assertEqual(saved_progress.data[0]['last_page'], 1)
+
+		started = self.client.post(reverse('assignment_attempt_start', args=[assignment_id]), format='json')
+		self.assertEqual(started.status_code, status.HTTP_201_CREATED, started.data)
+		submitted = self.client.post(
+			reverse('submit_assignment', args=[assignment_id]),
+			{
+				'submission_id': started.data['id'],
+				'answers': {
+					str(questions['Which word is a greeting?']): 'B',
+					str(questions['Which reply accepts thanks?']): 'C',
+				},
+			},
+			format='json',
+		)
+		self.assertEqual(submitted.status_code, status.HTTP_200_OK, submitted.data)
+		self.assertEqual(submitted.data['score'], 5)
+		self.assertEqual(submitted.data['correct_count'], 1)
+
+		history = self.client.get(reverse('assignment_submissions', args=[assignment_id]))
+		self.assertEqual(history.status_code, status.HTTP_200_OK)
+		self.assertEqual(history.data[0]['score'], 5)
+		review = self.client.get(reverse(
+			'assignment_submission_review',
+			args=[assignment_id, submitted.data['id']],
+		))
+		self.assertEqual(review.status_code, status.HTTP_200_OK)
+		self.assertEqual(review.data['score'], 5)
+		summary = self.client.get(reverse('profile_summary'))
+		self.assertEqual(summary.status_code, status.HTTP_200_OK)
+		self.assertEqual(summary.data['courses'][0]['grades'][0]['score'], 5)

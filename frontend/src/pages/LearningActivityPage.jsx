@@ -93,10 +93,18 @@ const ActivityWritingPad = ({ onChange, disabled }) => {
   );
 };
 
+const directionHint = {
+  meaning_to_word: 'Nhìn nghĩa và gõ từ.',
+  word_to_meaning: 'Nhìn từ và gõ nghĩa.',
+};
+
 export default function LearningActivityPage() {
   const { id: courseId, activityId } = useParams();
   const [course, setCourse] = useState(null);
   const [activity, setActivity] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [round, setRound] = useState(null);
+  const [review, setReview] = useState(null);
   const [answers, setAnswers] = useState({});
   const [strokes, setStrokes] = useState({});
   const [result, setResult] = useState(null);
@@ -108,13 +116,15 @@ export default function LearningActivityPage() {
     Promise.all([
       courseApi.getCourseDetail(courseId),
       courseApi.getLearningActivity(activityId),
-    ]).then(([courseData, activityData]) => {
+      courseApi.getLearningActivityAttempts(activityId).catch(() => []),
+    ]).then(([courseData, activityData, attemptRows]) => {
       if (!active) return;
       if (Number(activityData.course) !== Number(courseId)) {
         throw new Error('Bài luyện ngắn không thuộc khóa học này.');
       }
       setCourse(courseData);
       setActivity(activityData);
+      setHistory(Array.isArray(attemptRows) ? attemptRows : []);
     }).catch((error) => {
       if (!active) return;
       console.error('Failed to load short activity:', error);
@@ -129,23 +139,54 @@ export default function LearningActivityPage() {
     setAnswers((current) => ({ ...current, [itemId]: value }));
   };
 
-  const canSubmit = activity?.items?.every((item) => (
-    activity.activity_type === 'writing'
+  const questions = round?.items || [];
+  const canSubmit = questions.every((item) => (
+    activity?.activity_type === 'writing'
       ? (strokes[item.id] || []).length > 0
       : Boolean((answers[item.id] || '').trim())
   ));
 
-  const submit = async (event) => {
-    event.preventDefault();
-    if (!canSubmit || submitting || result) return;
+  const beginRound = async () => {
     setSubmitting(true);
     try {
-      const responses = activity.items.map((item) => (
+      const session = await courseApi.startLearningActivitySession(activity.id);
+      setRound(session);
+      setReview(null);
+      setResult(null);
+      setAnswers({});
+      setStrokes({});
+    } catch (error) {
+      toast.error(error.response?.data?.items?.[0] || error.response?.data?.detail || 'Không mở được lượt luyện.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openReview = async (attemptId) => {
+    try {
+      const detail = await courseApi.getLearningActivityAttempt(activity.id, attemptId);
+      setReview(detail);
+      setRound(null);
+      setResult(null);
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Không mở được lần làm này.');
+    }
+  };
+
+  const submit = async (event) => {
+    event.preventDefault();
+    if (!canSubmit || submitting || result || !round) return;
+    setSubmitting(true);
+    try {
+      const responses = questions.map((item) => (
         activity.activity_type === 'writing'
           ? { item_id: item.id, strokes: strokes[item.id] }
           : { item_id: item.id, answer: answers[item.id] || '' }
       ));
-      setResult(await courseApi.submitLearningActivity(activity.id, responses));
+      const saved = await courseApi.submitLearningActivity(activity.id, responses, round.attempt_id);
+      setResult(saved);
+      const attemptRows = await courseApi.getLearningActivityAttempts(activity.id);
+      setHistory(Array.isArray(attemptRows) ? attemptRows : []);
       toast.success(activity.activity_type === 'writing' ? 'Đã lưu lượt luyện viết.' : 'Đã hoàn thành và chấm hoạt động.');
     } catch (error) {
       console.error('Failed to submit short activity:', error);
@@ -160,7 +201,15 @@ export default function LearningActivityPage() {
     return <main className="mx-auto max-w-2xl px-4 py-16 text-center"><p className="text-slate-700">Không thể mở hoạt động này.</p><Link to={`/courses/${courseId}`} className="mt-4 inline-flex items-center gap-2 text-sm font-semibold text-emerald-800"><ArrowLeft className="h-4 w-4" /> Quay lại khóa học</Link></main>;
   }
 
-  const answerById = Object.fromEntries((result?.results || []).map((item) => [item.item_id, item]));
+  const shown = review?.results
+    ? review.results.map((item) => ({
+      id: item.item_id,
+      stimulus: item.stimulus,
+      direction: item.direction,
+      options: [],
+    }))
+    : questions;
+  const answerById = Object.fromEntries(((review || result)?.results || []).map((item) => [item.item_id, item]));
   return (
     <main className="mx-auto max-w-3xl px-4 py-8 sm:px-6">
       <Link to={`/courses/${courseId}`} className="inline-flex items-center gap-2 text-sm font-semibold text-slate-600 hover:text-emerald-800"><ArrowLeft className="h-4 w-4" /> {course.title}</Link>
@@ -170,19 +219,51 @@ export default function LearningActivityPage() {
         {activity.description && <p className="mt-2 whitespace-pre-line text-sm leading-6 text-slate-600">{activity.description}</p>}
       </header>
 
+      {history.length > 0 && (
+        <section className="mt-5 rounded-xl border border-slate-200 bg-white p-4">
+          <h2 className="font-semibold text-slate-900">Các lần đã làm</h2>
+          <ul className="mt-3 space-y-2">
+            {history.map((attempt) => (
+              <li key={attempt.id} className="flex items-center justify-between gap-3 text-sm">
+                <span>{new Date(attempt.submitted_at).toLocaleString('vi-VN')} · {attempt.score == null ? 'Đã lưu nét' : `${attempt.score}/10`}</span>
+                <button type="button" onClick={() => openReview(attempt.id)} className="font-semibold text-indigo-700">Xem lại</button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {!round && !review && (
+        <button type="button" onClick={beginRound} disabled={submitting} className="mt-5 inline-flex min-h-11 items-center gap-2 rounded-lg bg-indigo-700 px-5 py-3 text-sm font-semibold text-white disabled:opacity-50">
+          {history.length ? 'Làm lại' : 'Bắt đầu'}
+        </button>
+      )}
+      {review && (
+        <button type="button" onClick={beginRound} disabled={submitting} className="mt-5 inline-flex min-h-11 items-center rounded-lg border border-indigo-200 px-5 py-3 text-sm font-semibold text-indigo-800">
+          Làm lại
+        </button>
+      )}
+
       <form onSubmit={submit} className="space-y-4 py-5">
-        {activity.items.map((item, index) => {
+        {shown.map((item, index) => {
           const itemResult = answerById[item.id];
+          const locked = Boolean(result || review);
           return (
-            <section key={item.id} className="rounded-2xl border border-slate-200 bg-white p-5">
+            <section key={`${item.id}-${index}`} className="rounded-2xl border border-slate-200 bg-white p-5">
               <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Nội dung {index + 1}</p>
-              <h2 className="mt-2 whitespace-pre-line font-semibold text-slate-900">{item.prompt}</h2>
-              {activity.activity_type === 'quiz' ? (
+              {item.direction && <p className="mt-2 text-xs font-semibold text-indigo-700">{directionHint[item.direction]}</p>}
+              <h2 className="mt-2 whitespace-pre-line font-semibold text-slate-900">{item.stimulus}</h2>
+              {activity.activity_type === 'quiz' && locked ? (
+                <div className="mt-4 space-y-2 text-sm">
+                  <p className="text-slate-700">Bạn chọn: {itemResult?.answer || '—'}</p>
+                  {itemResult && <p className={`font-semibold ${itemResult.is_correct ? 'text-emerald-700' : 'text-rose-700'}`}>{itemResult.is_correct ? 'Chính xác.' : `Chưa đúng. Đáp án: ${itemResult.target}`}</p>}
+                </div>
+              ) : activity.activity_type === 'quiz' ? (
                 <div className="mt-4 space-y-3">
                   <div className="grid gap-2">
                     {(item.options || []).map((option) => (
                       <label key={option} className={`flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-3 text-sm ${answers[item.id] === option ? 'border-indigo-500 bg-indigo-50' : 'border-slate-200 hover:bg-slate-50'}`}>
-                        <input type="radio" name={`item-${item.id}`} value={option} checked={answers[item.id] === option} disabled={Boolean(result)} onChange={() => setAnswer(item.id, option)} />
+                        <input type="radio" name={`item-${item.id}`} value={option} checked={answers[item.id] === option} disabled={locked} onChange={() => setAnswer(item.id, option)} />
                         <span>{option}</span>
                         {itemResult?.target === option && <CheckCircle2 className="ml-auto h-4 w-4 text-emerald-700" />}
                       </label>
@@ -192,34 +273,40 @@ export default function LearningActivityPage() {
                 </div>
               ) : activity.activity_type === 'vocabulary' ? (
                 <div className="mt-4 space-y-3">
-                  <input value={answers[item.id] || ''} disabled={Boolean(result)} onChange={(event) => setAnswer(item.id, event.target.value)} aria-label={`Đáp án nội dung ${index + 1}`} className="w-full rounded-lg border border-slate-300 px-3 py-3 text-lg" placeholder="Nhập câu trả lời" />
+                  {locked ? (
+                    <p className="text-sm text-slate-700">Bạn đã trả lời: {itemResult?.answer || '—'}</p>
+                  ) : (
+                    <input value={answers[item.id] || ''} onChange={(event) => setAnswer(item.id, event.target.value)} aria-label={`Đáp án nội dung ${index + 1}`} className="w-full rounded-lg border border-slate-300 px-3 py-3 text-lg" placeholder={item.direction === 'word_to_meaning' ? 'Nhập nghĩa' : 'Nhập từ'} />
+                  )}
                   {itemResult && <p className={`text-sm font-semibold ${itemResult.is_correct ? 'text-emerald-700' : 'text-rose-700'}`}>{itemResult.is_correct ? 'Chính xác.' : `Chưa đúng. Đáp án: ${itemResult.target}`}</p>}
                 </div>
               ) : (
                 <div className="mt-4 space-y-3">
-                  <p lang="ja" className="text-center text-6xl font-medium text-indigo-900">{item.target}</p>
-                  <ActivityWritingPad
-                    disabled={Boolean(result)}
-                    onChange={(value) => setStrokes((current) => ({ ...current, [item.id]: value }))}
-                  />
-                  {itemResult && <p className="text-center text-sm text-indigo-800">Đã lưu {itemResult.strokes.length} nét luyện tập. Đây là hoạt động thực hành, chưa có nhận diện/chấm tự động nét chữ.</p>}
+                  <p lang="ja" className="text-center text-6xl font-medium text-indigo-900">{item.stimulus}</p>
+                  {!locked && (
+                    <ActivityWritingPad
+                      key={`${round?.attempt_id}-${item.id}`}
+                      onChange={(value) => setStrokes((current) => ({ ...current, [item.id]: value }))}
+                    />
+                  )}
+                  {itemResult && <p className="text-center text-sm text-indigo-800">Đã lưu {(itemResult.strokes || []).length} nét luyện tập. Đây là hoạt động thực hành, chưa có nhận diện/chấm tự động nét chữ.</p>}
                 </div>
               )}
             </section>
           );
         })}
-        {result && activity.activity_type !== 'writing' && (
+        {(result || review) && activity.activity_type !== 'writing' && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-center">
-            <p className="font-semibold text-emerald-900">Kết quả: {result.score}/10</p>
-            <p className="mt-1 text-sm text-emerald-800">Đã trả lời đúng {result.correct_count} trên {result.total_items} nội dung.</p>
+            <p className="font-semibold text-emerald-900">Kết quả: {(result || review).score}/10</p>
+            {result?.correct_count != null && <p className="mt-1 text-sm text-emerald-800">Đã trả lời đúng {result.correct_count} trên {result.total_items} nội dung.</p>}
           </div>
         )}
-        {result && activity.activity_type === 'writing' && (
+        {(result || review) && activity.activity_type === 'writing' && (
           <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-center text-sm text-indigo-900">
             Lượt luyện viết đã được lưu. Ký tự mẫu vẫn hiển thị để bạn tự đối chiếu; hệ thống không tự chấm hình dạng nét.
           </div>
         )}
-        {!result && (
+        {round && !result && (
           <button type="submit" disabled={!canSubmit || submitting} className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-indigo-700 px-5 py-3 text-sm font-semibold text-white hover:bg-indigo-800 disabled:cursor-not-allowed disabled:opacity-50">
             <Send className="h-4 w-4" /> {submitting ? 'Đang lưu…' : activity.activity_type === 'writing' ? 'Lưu lượt luyện viết' : 'Nộp và xem kết quả'}
           </button>

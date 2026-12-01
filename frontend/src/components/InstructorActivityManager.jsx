@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import { BookOpenCheck, Plus, Save, Send, WandSparkles } from 'lucide-react';
 import { courseApi } from '../api/courseApi';
+import { scripts } from '../data/kana';
+import { parseActivityCsv } from '../data/csvBank';
+import CsvFormatGuide from './CsvFormatGuide';
 
 const emptyItem = (type = 'quiz') => ({
   prompt: '',
@@ -14,6 +17,9 @@ const emptyForm = () => ({
   description: '',
   activity_type: 'quiz',
   module: '',
+  session_size: 0,
+  script: 'hiragana',
+  characters: [],
   is_published: true,
   notify_students: true,
   items: [emptyItem()],
@@ -31,7 +37,9 @@ export default function InstructorActivityManager({ courseId, modules }) {
   const [editingId, setEditingId] = useState(null);
   const [loadedCourseId, setLoadedCourseId] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [csvName, setCsvName] = useState('');
   const loadRequest = useRef(0);
+  const csvInputRef = useRef(null);
 
   const fetchActivities = useCallback(
     () => courseApi.getCourseLearningActivities(courseId),
@@ -91,7 +99,8 @@ export default function InstructorActivityManager({ courseId, modules }) {
     setForm((current) => ({
       ...current,
       activity_type: activityType,
-      items: current.items.map(() => emptyItem(activityType)),
+      characters: [],
+      items: activityType === 'writing' ? [] : current.items.map(() => emptyItem(activityType)),
     }));
   };
 
@@ -103,6 +112,9 @@ export default function InstructorActivityManager({ courseId, modules }) {
       activity_type: activity.activity_type,
       module: activity.module || '',
       is_published: activity.is_published,
+      session_size: activity.session_size || 0,
+      script: (activity.items || []).some((item) => scripts.katakana.characters.includes(item.answer)) ? 'katakana' : 'hiragana',
+      characters: activity.activity_type === 'writing' ? activity.items.map((item) => item.answer) : [],
       notify_students: true,
       items: activity.items.map((item) => ({
         prompt: item.prompt,
@@ -115,26 +127,65 @@ export default function InstructorActivityManager({ courseId, modules }) {
 
   const clearForm = () => {
     setEditingId(null);
+    setCsvName('');
     setForm(emptyForm());
+  };
+
+  const bankCount = form.activity_type === 'writing'
+    ? form.characters.length
+    : form.items.filter((item) => item.prompt.trim() && item.answer.trim()).length;
+
+  const importCsv = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setCsvName(file.name);
+    const csv = await file.text();
+    if (!editingId) {
+      const parsed = parseActivityCsv(csv, form.activity_type);
+      if (parsed.errors.length) toast.error(parsed.errors[0]);
+      if (!parsed.items.length) return;
+      setForm((current) => ({ ...current, items: parsed.items }));
+      toast.success(`Đã đưa ${parsed.items.length} câu vào ngân hàng. Hãy lưu hoạt động.`);
+      return;
+    }
+    try {
+      const result = await courseApi.importLearningActivityBank(editingId, csv);
+      if (result.errors?.length) toast.error(result.errors[0]);
+      if (result.added) toast.success(`Đã thêm ${result.added} câu vào ngân hàng.`);
+      if (result.activity) editActivity(result.activity);
+      await loadActivities();
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Không nhập được tệp.');
+    }
   };
 
   const saveActivity = async (event) => {
     event.preventDefault();
-    const items = form.items.map((item) => ({
-      prompt: item.prompt.trim(),
-      answer: item.answer.trim(),
-      options: form.activity_type === 'quiz'
-        ? item.options.split('\n').map((option) => option.trim()).filter(Boolean)
-        : [],
-    }));
+    const items = form.activity_type === 'writing'
+      ? form.characters.map((character) => ({ prompt: 'Viết ký tự', answer: character, options: [] }))
+      : form.items.map((item) => ({
+        prompt: item.prompt.trim(),
+        answer: item.answer.trim(),
+        options: form.activity_type === 'quiz'
+          ? item.options.split('\n').map((option) => option.trim()).filter(Boolean)
+          : [],
+      }));
+    if (form.activity_type === 'writing' && items.length === 0) {
+      toast.error('Hãy chọn ít nhất một ký tự trên bảng chữ.');
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
         ...form,
         module: form.module ? Number(form.module) : null,
+        session_size: Number(form.session_size) || 0,
         items,
       };
       delete payload.notify_students;
+      delete payload.characters;
+      delete payload.script;
       if (editingId) {
         await courseApi.updateLearningActivity(editingId, {
           ...payload,
@@ -163,8 +214,11 @@ export default function InstructorActivityManager({ courseId, modules }) {
         <p className="text-xs font-bold uppercase tracking-wider text-indigo-700">Bài học ngắn dùng chung</p>
         <h2 className="mt-1 text-xl font-semibold text-slate-950">Tạo hoạt động luyện tập</h2>
         <p className="mt-1 max-w-3xl text-sm text-slate-600">
-          Dùng trắc nghiệm cho mọi môn, gõ đáp án để ôn từ vựng, hoặc tạo mục luyện viết ký tự. Phần viết lưu nét người học nhưng không tự nhận diện/chấm chữ viết.
+          Trắc nghiệm rút từ ngân hàng. Luyện từ hỏi nghĩa sang từ hoặc từ sang nghĩa. Luyện ký tự chọn trên bảng hiragana hoặc katakana và không tự chấm nét.
         </p>
+        <div className="mt-4 max-w-3xl">
+          <CsvFormatGuide />
+        </div>
       </header>
 
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1.3fr)_minmax(18rem,0.7fr)]">
@@ -200,20 +254,90 @@ export default function InstructorActivityManager({ courseId, modules }) {
             <textarea rows={2} value={form.description} onChange={(event) => setForm((current) => ({ ...current, description: event.target.value }))} className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2.5" />
           </label>
 
+          <label className="block text-sm font-medium text-slate-700">
+            Số câu mỗi lượt
+            <input type="number" min="0" max="50" value={form.session_size} onChange={(event) => setForm((current) => ({ ...current, session_size: event.target.value }))} className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2.5" />
+            <span className="mt-1 block text-xs font-normal text-slate-500">0 nghĩa là dùng cả ngân hàng. Câu chưa gặp được rút trước, sau đó đến câu làm lâu nhất.</span>
+          </label>
+
+          {form.activity_type !== 'writing' && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm font-semibold text-slate-900">Ngân hàng đang có {bankCount} câu</p>
+                <button
+                  type="button"
+                  onClick={() => csvInputRef.current?.click()}
+                  className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-800"
+                >
+                  Chọn tệp CSV
+                </button>
+                <input
+                  ref={csvInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  className="sr-only"
+                  onChange={importCsv}
+                />
+              </div>
+              <p className="mt-2 text-xs text-slate-600">
+                {csvName ? `Đã chọn ${csvName}. ` : ''}
+                Có thể nhập nghĩa và từ bằng tay bên dưới, hoặc chọn tệp để thêm cả ngân hàng.
+                {editingId ? ' Tệp được thêm vào hoạt động đang sửa.' : ' Với hoạt động mới, hãy lưu sau khi tệp đã vào danh sách.'}
+              </p>
+            </div>
+          )}
+
           <div className="space-y-4">
-            {form.items.map((item, index) => (
+            {form.activity_type === 'writing' ? (
+              <fieldset className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                <legend className="text-sm font-semibold text-slate-800">Bảng chữ</legend>
+                <div className="flex gap-2">
+                  {Object.entries(scripts).map(([key, script]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setForm((current) => ({ ...current, script: key, characters: [] }))}
+                      className={`rounded-lg border px-3 py-1.5 text-sm font-semibold ${form.script === key ? 'border-indigo-600 bg-indigo-50 text-indigo-800' : 'border-slate-300 text-slate-700'}`}
+                    >
+                      {script.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-5 gap-2 sm:grid-cols-10">
+                  {scripts[form.script].characters.map((character) => {
+                    const selected = form.characters.includes(character);
+                    return (
+                      <button
+                        key={character}
+                        type="button"
+                        onClick={() => setForm((current) => ({
+                          ...current,
+                          characters: selected
+                            ? current.characters.filter((item) => item !== character)
+                            : [...current.characters, character],
+                        }))}
+                        className={`rounded-lg border py-2 text-lg ${selected ? 'border-indigo-600 bg-indigo-700 text-white' : 'border-slate-300 bg-white text-slate-900'}`}
+                      >
+                        {character}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-xs text-slate-500">Đã chọn {form.characters.length} ký tự. Học viên vẽ các chữ này; hệ thống không tự chấm nét.</p>
+              </fieldset>
+            ) : form.items.map((item, index) => (
               <fieldset key={index} className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
                 <div className="flex items-center justify-between">
                   <legend className="text-sm font-semibold text-slate-800">Nội dung {index + 1}</legend>
                   {form.items.length > 1 && <button type="button" onClick={() => setForm((current) => ({ ...current, items: current.items.filter((_, itemIndex) => itemIndex !== index) }))} className="text-xs font-semibold text-rose-700">Xóa</button>}
                 </div>
                 <label className="block text-sm text-slate-700">
-                  {form.activity_type === 'writing' ? 'Hướng dẫn luyện viết' : 'Câu hỏi / gợi ý'}
-                  <input required value={item.prompt} onChange={(event) => setItem(index, 'prompt', event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2" placeholder={form.activity_type === 'writing' ? 'Viết theo mẫu bên dưới' : 'Nhập câu hỏi hoặc nghĩa cần ôn'} />
+                  {form.activity_type === 'vocabulary' ? 'Nghĩa' : 'Câu hỏi / gợi ý'}
+                  <input required value={item.prompt} onChange={(event) => setItem(index, 'prompt', event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2" placeholder={form.activity_type === 'vocabulary' ? 'Nghĩa học viên nhìn thấy' : 'Nhập câu hỏi'} />
                 </label>
                 <label className="block text-sm text-slate-700">
-                  {form.activity_type === 'writing' ? 'Ký tự mẫu' : 'Đáp án'}
-                  <input required value={item.answer} onChange={(event) => setItem(index, 'answer', event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2" placeholder={form.activity_type === 'writing' ? 'あ, 漢字, 한글…' : 'Đáp án đúng'} />
+                  {form.activity_type === 'vocabulary' ? 'Từ' : 'Đáp án'}
+                  <input required value={item.answer} onChange={(event) => setItem(index, 'answer', event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2" placeholder={form.activity_type === 'vocabulary' ? 'Từ cần nhớ' : 'Đáp án đúng'} />
                 </label>
                 {form.activity_type === 'quiz' && (
                   <>
@@ -226,9 +350,11 @@ export default function InstructorActivityManager({ courseId, modules }) {
                 )}
               </fieldset>
             ))}
-            <button type="button" onClick={() => setForm((current) => ({ ...current, items: [...current.items, emptyItem(current.activity_type)] }))} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
-              <Plus className="h-4 w-4" /> Thêm nội dung
-            </button>
+            {form.activity_type !== 'writing' && (
+              <button type="button" onClick={() => setForm((current) => ({ ...current, items: [...current.items, emptyItem(current.activity_type)] }))} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                <Plus className="h-4 w-4" /> Thêm nội dung
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-5 border-t border-slate-200 pt-4">
@@ -269,7 +395,7 @@ export default function InstructorActivityManager({ courseId, modules }) {
                   <li key={activity.id} className="flex items-start justify-between gap-3 py-3">
                     <div className="min-w-0">
                       <p className="truncate text-sm font-semibold text-slate-800">{activity.title}</p>
-                      <p className="mt-1 text-xs text-slate-500">{activityLabels[activity.activity_type]} · {activity.is_published ? 'Đang mở' : 'Bản nháp'}</p>
+                      <p className="mt-1 text-xs text-slate-500">{activityLabels[activity.activity_type]} · {activity.items?.length || 0} câu · {activity.is_published ? 'Đang mở' : 'Bản nháp'}</p>
                     </div>
                     <button type="button" onClick={() => editActivity(activity)} className="shrink-0 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Sửa</button>
                   </li>

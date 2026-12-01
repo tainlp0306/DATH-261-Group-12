@@ -2,11 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { courseApi } from '../api/courseApi';
+import PrerequisitePicker from '../components/PrerequisitePicker';
 import LoadingSpinner from '../components/LoadingSpinner';
 import InstructorAssignments from '../components/InstructorAssignments';
 import CourseAnalytics from '../components/CourseAnalytics';
+import VocabularyEditor from '../components/VocabularyEditor';
 import InstructorActivityManager from '../components/InstructorActivityManager';
-import PrerequisitePicker from '../components/PrerequisitePicker';
 import {
   ArrowLeft,
   Layers,
@@ -552,7 +553,18 @@ const InstructorManageCoursePage = () => {
 
         <button
           type="button"
-          data-testid="tab-activities"
+          data-testid="tab-vocabulary"
+          onClick={() => setActiveTab('vocabulary')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all ${
+            activeTab === 'vocabulary'
+              ? 'bg-indigo-600 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <BookOpen className="w-4 h-4" /> Luyện tập
+        </button>
+        <button
+          type="button"          data-testid="tab-activities"
           onClick={() => setActiveTab('activities')}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all ${
             activeTab === 'activities'
@@ -754,6 +766,7 @@ const InstructorManageCoursePage = () => {
 
       {activeTab === 'analytics' && <CourseAnalytics courseId={Number(id)} />}
 
+      {activeTab === 'vocabulary' && <VocabularyEditor courseId={id} />}
       {activeTab === 'activities' && <InstructorActivityManager courseId={Number(id)} modules={course?.modules || []} />}
 
       {activeTab === 'announcements' && (
@@ -921,12 +934,16 @@ const InstructorManageCoursePage = () => {
                 />
               </div>
 
-              <label className="block text-xs font-bold uppercase text-slate-600">
+              <div className="block text-xs font-bold uppercase text-slate-600">
                 Khóa học tiên quyết
-                <PrerequisitePicker options={prerequisiteOptions} selected={settingsPrerequisites} onChange={setSettingsPrerequisites} disabled={settingsLoading} />
+                <PrerequisitePicker
+                  options={prerequisiteOptions}
+                  selectedIds={settingsPrerequisites}
+                  onChange={setSettingsPrerequisites}
+                  disabled={settingsLoading}
+                />
                 <span className="mt-1 block text-xs font-normal normal-case text-slate-500">Chọn hoặc bỏ chọn nhiều khóa học.</span>
-              </label>
-
+              </div>
               <div className="flex items-center justify-between p-3.5 bg-slate-50 rounded-xl border border-slate-200">
                 <div>
                   <span className="block text-xs font-bold text-slate-800">Xuất bản khóa học</span>

@@ -1,23 +1,48 @@
-import React from 'react';
+export default function PrerequisitePicker({ options, selectedIds, onChange, disabled = false }) {
+  const selected = new Set(selectedIds.map(Number));
 
-const PrerequisitePicker = ({ options, selected, onChange, disabled = false }) => {
-  const selectedIds = new Set(selected.map(Number));
-  const toggle = (id, checked) => {
-    onChange(checked
-      ? [...selectedIds, Number(id)]
-      : [...selectedIds].filter((selectedId) => selectedId !== Number(id)));
+  const toggle = (id) => {
+    const next = new Set(selected);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    onChange(Array.from(next));
   };
 
   return (
-    <div className="mt-2 max-h-52 space-y-1 overflow-y-auto border border-slate-300 bg-white p-2">
-      {options.length === 0 ? <p className="px-2 py-3 text-xs font-normal normal-case text-slate-500">Chưa có khóa học phù hợp.</p> : options.map((option) => (
-        <label key={option.id} className="flex cursor-pointer items-start gap-2 px-2 py-2 text-xs font-normal normal-case text-slate-700 hover:bg-slate-50">
-          <input type="checkbox" checked={selectedIds.has(Number(option.id))} disabled={disabled} onChange={(event) => toggle(option.id, event.target.checked)} className="mt-0.5 accent-emerald-800" />
-          <span>{option.title}<span className="ml-1 text-slate-500">· {option.instructor_username}</span></span>
-        </label>
-      ))}
+    <div className="mt-1.5 rounded-xl border border-slate-200 bg-white">
+      {options.length === 0 ? (
+        <p className="px-3 py-2 text-xs font-normal normal-case text-slate-500">Chưa có khóa học nào để chọn.</p>
+      ) : (
+        <ul className="max-h-48 divide-y divide-slate-100 overflow-y-auto">
+          {options.map((option) => (
+            <li key={option.id}>
+              <label className="flex cursor-pointer items-start gap-2 px-3 py-2 text-sm font-normal normal-case text-slate-800">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  checked={selected.has(option.id)}
+                  disabled={disabled}
+                  onChange={() => toggle(option.id)}
+                />
+                <span>{option.title} · {option.instructor_username}</span>
+              </label>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex items-center justify-between border-t border-slate-100 px-3 py-2">
+        <span className="text-xs font-normal normal-case text-slate-500">
+          Đã chọn {selected.size} khóa. Có thể chọn nhiều khóa hoặc bỏ hết.
+        </span>
+        <button
+          type="button"
+          disabled={disabled || selected.size === 0}
+          onClick={() => onChange([])}
+          className="text-xs font-semibold text-rose-600 disabled:text-slate-300"
+        >
+          Bỏ chọn
+        </button>
+      </div>
     </div>
   );
-};
-
-export default PrerequisitePicker;
+}
