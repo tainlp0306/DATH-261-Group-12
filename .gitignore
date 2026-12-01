@@ -14,3 +14,4 @@ backend/**/*.py[cod]
 frontend/node_modules/
 frontend/dist/
 frontend/.env
+backend/local.sqlite3
