@@ -50,7 +50,7 @@ async function login(username) {
   return payload.access;
 }
 
-test('learner enrols, completes a lesson, submits a quiz, and sees the score', async ({ page }) => {
+test('learner enrols, completes a lesson, submits a quiz, and verifies progress and history', async ({ page }) => {
   const title = `E2E UI course ${Date.now()}`;
   const lessonTitle = 'E2E greeting lesson';
   const quizTitle = 'E2E greeting quiz';
@@ -120,6 +120,8 @@ test('learner enrols, completes a lesson, submits a quiz, and sees the score', a
   await expect(page.getByText('Hello is used to greet someone.')).toBeVisible();
   await page.getByRole('button', { name: 'Đánh dấu hoàn thành' }).click();
   await expect(page.getByRole('button', { name: 'Đã hoàn thành' })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Đã hoàn thành' })).toBeVisible();
 
   await page.getByRole('link', { name: title }).click();
   await page.getByRole('link', { name: quizTitle }).click();
@@ -127,4 +129,8 @@ test('learner enrols, completes a lesson, submits a quiz, and sees the score', a
   await page.getByRole('radio', { name: /B\.\s*Hello/ }).check();
   await page.getByRole('button', { name: 'Nộp bài' }).click();
   await expect(page.getByText(/Điểm:\s*10(?:\.0)?\s*\/\s*10/)).toBeVisible();
+  await page.getByRole('button', { name: 'Xem lịch sử các lượt' }).click();
+  await expect(page.getByRole('heading', { name: 'Lịch sử làm bài' })).toBeVisible();
+  await expect(page.getByText('Lượt 1', { exact: true })).toBeVisible();
+  await expect(page.getByText('10 / 10', { exact: true })).toBeVisible();
 });
