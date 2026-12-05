@@ -150,7 +150,6 @@
 - [X] `cd backend; python manage.py check` hoàn tất không lỗi.
 - [X] `cd backend; python manage.py makemigrations --check --dry-run` không phát hiện migration thiếu.
 - [X] `cd backend; python manage.py test lms_core` chạy với PostgreSQL trong Docker Compose; 36 test passed.
-- [X] `cd frontend; npm run test:e2e -- --project=chromium e2e/learner-study-flow.spec.js` xác minh học viên đăng ký khóa học, trạng thái hoàn thành bài học được lưu sau khi tải lại trang, nộp quiz và thấy điểm trong lịch sử lượt làm.
 - [X] `cd frontend; npm run lint` không có lỗi lint mới (còn các warning đã tồn tại).
 - [X] `cd frontend; npm run build` hoàn tất thành công.
 
