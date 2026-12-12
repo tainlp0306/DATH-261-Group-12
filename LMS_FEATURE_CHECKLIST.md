@@ -1,7 +1,3 @@
-# LingoSphere LMS - Feature QA Checklist
-
-> Mục đích: kiểm tra từng thao tác nhỏ bằng trình duyệt/API trước khi nghiệm thu. Chỉ đánh dấu `[x]` sau khi đã chạy và xác nhận kết quả; checklist không khẳng định các mục đã được kiểm thử thủ công.
-
 ## 0. Chuẩn bị
 
 - [x] Tạo dữ liệu mẫu bằng `docker compose exec backend python manage.py seed_demo_data` (tài khoản và chi tiết nằm trong `DEMO_DATA.md`).
